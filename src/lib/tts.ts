@@ -335,12 +335,13 @@ type Item = {
   audio?: Promise<string | null> | null
 }
 
-export function createSpeaker(): Speaker {
+export function createSpeaker(opts?: { onFirstAudio?: () => void }): Speaker {
   const queue: Item[] = []
   let buffer = ''
   let cancelled = false
   let outLevel = 0
   let pumping = false
+  let firstAudioFired = false
 
   let currentAudio: HTMLAudioElement | null = null
   let nativeInFlight = false
@@ -426,6 +427,10 @@ export function createSpeaker(): Speaker {
   async function speakOne(item: Item): Promise<void> {
     if (cancelled) return
     setSpeaking(item.text)
+    if (!firstAudioFired) {
+      firstAudioFired = true
+      opts?.onFirstAudio?.()
+    }
     try {
       const url = item.audio ? await item.audio : null
       if (cancelled) return

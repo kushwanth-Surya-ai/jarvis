@@ -40,6 +40,10 @@ export type VadHandlers = {
 
 export type Vad = {
   stop: () => void
+  /** End any active speech segment immediately so it can be transcribed. */
+  flush: () => void
+  /** Push-to-talk mode: start capturing immediately and suppress silence splitting. */
+  setPushToTalk: (active: boolean) => void
   /** Raise the trigger bar while JARVIS speaks, so his own playback leaking
    *  past echo cancellation does not register as the user talking. */
   setGuard: (on: boolean) => void
@@ -54,30 +58,17 @@ export type Vad = {
 
 /** How far above the noise floor the signal must rise to count as speech.
  *  The floor tracks the room, so this is a ratio, not an absolute level. */
-const TRIGGER_OVER_FLOOR = 2.6
+const TRIGGER_OVER_FLOOR = 2.5
 /** While he is speaking, demand this much more, so residual echo is ignored. */
 const GUARD_BOOST = 2.4
 /** Falling back below trigger×this ends the segment. Hysteresis stops a single
  *  dip mid-word from cutting a sentence in half. */
-const RELEASE_RATIO = 0.6
+const RELEASE_RATIO = 0.72
 
 /** Sustained energy for this long confirms speech rather than a knock or click. */
-const START_MS = 110
-/**
- * Quiet for this long ends the SEGMENT — which is no longer the same thing as
- * ending the turn.
- *
- * It used to be both, which is why this number was impossible to set: long
- * enough not to clip someone thinking mid-sentence meant every completed
- * question also sat waiting for nothing. Deciding whether the thought is
- * actually finished now happens a layer up, on the words rather than the
- * energy (see makeAssembler in voice.ts), so this can go back to being what it
- * should always have been — a cheap "have they stopped making noise" — and the
- * shorter window gets the transcript moving sooner.
- */
-const SILENCE_MS = 650
-/** Nobody speaks one segment for this long; cut it and transcribe what we have. */
-const MAX_MS = 20000
+const START_MS = 80
+const SILENCE_MS = 500
+const MAX_MS = 10000
 
 /** The floor adapts slowly upward (a fan spinning up) and quickly downward (a
  *  door closing), so it settles to genuine ambient noise without chasing speech. */
@@ -109,19 +100,28 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
         ? 'Microphone access denied — voice input is unavailable.'
         : 'No microphone available.',
     )
-    return { stop: () => {}, setGuard: () => {}, live: () => false, meter: () => ({ energy: 0, floor: 0, threshold: 0, speaking: false }) }
+    return { stop: () => {}, flush: () => {}, setPushToTalk: () => {}, setGuard: () => {}, live: () => false, meter: () => ({ energy: 0, floor: 0, threshold: 0, speaking: false }) }
   }
 
   if (typeof MediaRecorder === 'undefined') {
     h.onError('This browser cannot record audio — voice input is unavailable.')
-    return { stop: () => {}, setGuard: () => {}, live: () => false, meter: () => ({ energy: 0, floor: 0, threshold: 0, speaking: false }) }
+    return { stop: () => {}, flush: () => {}, setPushToTalk: () => {}, setGuard: () => {}, live: () => false, meter: () => ({ energy: 0, floor: 0, threshold: 0, speaking: false }) }
   }
 
   const mime = pickMime()
   const ctx = new AudioContext()
   // Some browsers start an AudioContext suspended even after a gesture; resume
-  // is a no-op when it is already running.
+  // is a no-op when it is already running, and retry on first interaction.
   void ctx.resume()
+  const resumeOnGesture = () => {
+    if (ctx.state === 'suspended') void ctx.resume()
+    if (ctx.state === 'running') {
+      window.removeEventListener('pointerdown', resumeOnGesture)
+      window.removeEventListener('keydown', resumeOnGesture)
+    }
+  }
+  window.addEventListener('pointerdown', resumeOnGesture)
+  window.addEventListener('keydown', resumeOnGesture)
   const source = ctx.createMediaStreamSource(stream)
   const analyser = ctx.createAnalyser()
   analyser.fftSize = 1024
@@ -131,6 +131,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
 
   let stopped = false
   let guard = false
+  let pushToTalk = false
   let floor = 0.01
   let smoothEnergy = 0
   let threshold = 0
@@ -203,6 +204,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
   const tick = () => {
     if (stopped) return
     raf = requestAnimationFrame(tick)
+    if (ctx.state === 'suspended') void ctx.resume()
 
     const energy = rms()
     smoothEnergy += (energy - smoothEnergy) * 0.5
@@ -220,6 +222,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
     const now = performance.now()
 
     if (!speaking) {
+      if (pushToTalk) return
       if (smoothEnergy > threshold) {
         if (armedAt === 0) {
           // Onset: start recording immediately so the first phoneme is captured,
@@ -241,6 +244,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
       }
     } else {
       if (smoothEnergy > release) lastLoud = now
+      if (pushToTalk) return
       const quietFor = now - lastLoud
       const runFor = now - speechStartedAt
       if (quietFor >= SILENCE_MS || runFor >= MAX_MS) {
@@ -262,6 +266,25 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
         void ctx.close()
       } catch {
         /* noop */
+      }
+    },
+    flush: () => {
+      if (speaking || armedAt !== 0) {
+        armedAt = 0
+        endSegment()
+      }
+    },
+    setPushToTalk: (active) => {
+      pushToTalk = active
+      if (ctx.state === 'suspended') void ctx.resume()
+      if (active && !speaking) {
+        if (armedAt === 0) {
+          armedAt = performance.now()
+          startRecorder()
+        }
+        speaking = true
+        speechStartedAt = armedAt
+        lastLoud = performance.now()
       }
     },
     setGuard: (on) => {

@@ -12,6 +12,8 @@ const client = new Anthropic({
   dangerouslyAllowBrowser: true,
 })
 
+import type { BridgeCard } from './dataWidgets'
+
 export type Msg = Anthropic.Beta.BetaMessageParam
 
 export type AskHandlers = {
@@ -19,6 +21,8 @@ export type AskHandlers = {
   onText: (delta: string) => void
   /** Fires when Claude starts running a remote tool. */
   onTool: (name: string) => void
+  /** Fires when the Google Bridge emits a grounded visualization card. */
+  onCard?: (card: BridgeCard) => void
 }
 
 /** The stream for the turn in flight, so a barge-in can abort it. Without this

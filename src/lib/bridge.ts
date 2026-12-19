@@ -1,4 +1,5 @@
 import type { AskHandlers } from './anthropic'
+import type { BridgeCard } from './dataWidgets'
 import type { Blade, Panel } from '../store'
 import { BRIDGE_WS_URL } from '../config'
 
@@ -26,6 +27,7 @@ type Frame = {
   message?: string
   panel?: Panel
   blade?: Blade
+  card?: BridgeCard
   op?: string
   args?: unknown
   id?: string
@@ -116,6 +118,13 @@ export function watchConnection(fn: (state: ConnectionState) => void) {
 
 export function isConnected(): boolean {
   return socket?.readyState === WebSocket.OPEN
+}
+
+/** Speculatively warm the bridge cache while the user is still speaking. */
+export function sendPrefetch(text: string): void {
+  if (socket?.readyState === WebSocket.OPEN && text.trim()) {
+    socket.send(JSON.stringify({ type: 'prefetch', text: text.trim() }))
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +324,7 @@ let pending: { finish: (fallback?: string) => void } | null = null
 
 export async function ask(
   prompt: string,
-  handlers: AskHandlers,
+  handlers: AskHandlers & { onCard?: (card: BridgeCard) => void },
 ): Promise<{ text: string; tools: string[] }> {
   /**
    * A new question supersedes the one in flight.
@@ -438,6 +447,12 @@ export async function ask(
             if (!msg.name) break
             tools.push(msg.name)
             handlers.onTool(prettyToolName(msg.name))
+            break
+
+          case 'card':
+            if (msg.card && (!msg.id || msg.id === id)) {
+              handlers.onCard?.(msg.card)
+            }
             break
 
           case 'done':

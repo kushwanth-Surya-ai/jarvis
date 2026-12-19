@@ -111,6 +111,10 @@ export function isConnected(): boolean {
   return usingBridge ? bridge.isConnected() : true
 }
 
+export function sendPrefetch(text: string): void {
+  if (usingBridge) bridge.sendPrefetch(text)
+}
+
 /**
  * Connection state, for the UI.
  *

@@ -3,6 +3,7 @@ import { getMic } from './audio'
 import { speakingNow, speakingSince } from './tts'
 import { startVad, type Vad } from './vad'
 import { caps } from './capabilities'
+import { useStore } from '../store'
 
 /**
  * The voice loop.
@@ -45,6 +46,8 @@ export type VoiceHandlers = {
   onSpeechStart: () => void
   /** Live transcript, for the caption under the reactor. */
   onPartial: (text: string) => void
+  /** Called while bridge STT is actively transcribing a flushed segment. */
+  onTranscribing?: (busy: boolean) => void
   /** A complete, endpointed utterance. */
   onUtterance: (text: string) => void
   /** The recogniser is unusable. Distinct from the user saying nothing. */
@@ -53,6 +56,10 @@ export type VoiceHandlers = {
 
 export type Voice = {
   stop: () => void
+  /** Commit any in-progress or buffered speech immediately. */
+  flush?: () => void
+  /** Push-to-talk mode: capture continuously while held and show live preview. */
+  setPushToTalk?: (active: boolean) => void
   /** True while a recogniser is actually running. */
   live: () => boolean
 }
@@ -152,9 +159,9 @@ const SELF_GUARD_MS = 350
  * more clause. Making it generous here is what would make every ordinary
  * question feel slow.
  */
-const SETTLE_MS = 250
+const SETTLE_MS = 150
 /** ...and this long when the sentence is plainly unfinished. */
-const CONTINUE_MS = 1600
+const CONTINUE_MS = 1100
 /**
  * Nothing is held longer than this in total. A ceiling rather than a timer:
  * without it, someone who ends every clause on "and" could hold a turn open
@@ -189,6 +196,50 @@ type Assembler = {
   held: () => string
 }
 
+const FILLERS = /\b(um+|uh+|er+|ah+|you know)\b/gi
+const SELF_CORRECTION = /^.*?\b(?:no wait|wait no|actually|i mean|scratch that|sorry)\b[,.\s]*/i
+const QUESTION_LEAD =
+  /^(what|where|when|who|whom|whose|which|why|how|is|are|was|were|can|could|would|will|shall|do|does|did|have|has|had)\b/i
+
+const PHONETIC_FIXES: Array<[RegExp, string]> = [
+  [/\banti[- ]?gravity\b/gi, 'Antigravity'],
+  [/\be[- ]?commerce\b/gi, 'e-commerce'],
+  [/\bget hub\b/gi, 'GitHub'],
+  [/\bv\.?\s*s\.?\s*code\b/gi, 'VS Code'],
+  [/\bjava\s+script\b/gi, 'JavaScript'],
+  [/\btype\s+script\b/gi, 'TypeScript'],
+  [/\bpie\s+thon\b/gi, 'Python'],
+]
+
+/**
+ * Clean up raw STT transcripts (Wispr Flow style): apply self-corrections,
+ * fix common tech phonetic artifacts, strip vocal disfluencies, collapse
+ * immediate word stutters, fix casing, and ensure end punctuation.
+ */
+function formatUtterance(raw: string): string {
+  let s = raw.trim()
+  if (SELF_CORRECTION.test(s)) {
+    const corrected = s.replace(SELF_CORRECTION, '').trim()
+    if (corrected.split(/\s+/).length >= 2) s = corrected
+  }
+  for (const [pattern, replacement] of PHONETIC_FIXES) {
+    s = s.replace(pattern, replacement)
+  }
+  s = s
+    .replace(FILLERS, ' ')
+    .replace(/\b(\w+)\s+\1\b/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s,.;:-]+/, '')
+    .trim()
+  if (!s) return ''
+  s = s.replace(/\bi\b/g, 'I')
+  s = s.charAt(0).toUpperCase() + s.slice(1)
+  if (!/[.!?]$/.test(s)) {
+    s += QUESTION_LEAD.test(s) ? '?' : '.'
+  }
+  return s
+}
+
 function makeAssembler(h: {
   emit: (text: string) => void
   partial: (text: string) => void
@@ -204,7 +255,7 @@ function makeAssembler(h: {
 
   const fire = () => {
     clear()
-    const text = held.trim()
+    const text = formatUtterance(held)
     held = ''
     firstAt = 0
     if (text) h.emit(text)
@@ -213,6 +264,7 @@ function makeAssembler(h: {
   return {
     feed(text, active) {
       if (!text.trim()) return
+      if (held && isDuplicateTail(held, text)) return
       held = `${held} ${text}`.replace(/\s+/g, ' ').trim()
       if (!firstAt) firstAt = Date.now()
       // The caption shows the whole thought as it assembles, not just the
@@ -260,6 +312,29 @@ const norm = (s: string) =>
     .replace(/[^a-z0-9' ]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+
+function isDuplicateTail(existing: string, incoming: string): boolean {
+  const a = norm(existing)
+  const b = norm(incoming)
+  if (!a || !b) return false
+  return a === b || a.endsWith(` ${b}`)
+}
+
+function stripConsumedPrefix(chunk: string, consumed: string): string {
+  const nc = norm(chunk)
+  const np = norm(consumed)
+  if (!nc || !np) return chunk
+  if (nc === np) return ''
+  if (chunk.toLowerCase().startsWith(consumed.toLowerCase())) {
+    return chunk.slice(consumed.length).replace(/^[\s,.;:!?-]+/, '').trim()
+  }
+  if (nc.startsWith(`${np} `)) {
+    const dropWords = np.split(' ').length
+    const words = chunk.trim().split(/\s+/)
+    return words.slice(dropWords).join(' ').replace(/^[\s,.;:!?-]+/, '').trim()
+  }
+  return chunk
+}
 
 /**
  * Short words that must always cut through, even when they collide with what
@@ -398,8 +473,17 @@ export async function startVoice(h: VoiceHandlers): Promise<Voice> {
     )
     return { stop: () => {}, live: () => false }
   }
-  diag.engine = caps().stt ? 'elevenlabs' : 'browser'
-  return caps().stt ? startElevenVoice(h) : startBrowserVoice(h)
+  const isElectron =
+    typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)
+  const hasBrowserStt =
+    typeof window !== 'undefined' &&
+    Boolean(
+      (window as any).SpeechRecognition ??
+        (window as any).webkitSpeechRecognition,
+    )
+  const useBridgeStt = caps().stt && (isElectron || !hasBrowserStt)
+  diag.engine = useBridgeStt ? 'elevenlabs' : 'browser'
+  return useBridgeStt ? startElevenVoice(h) : startBrowserVoice(h)
 }
 
 /** VAD + ElevenLabs Scribe. */
@@ -422,6 +506,55 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
    */
   const pendingAudio: Blob[] = []
   let draining = false
+  let flushAfterDrain = false
+  let pttActive = false
+  let previewRec: any = null
+  let previewText = ''
+
+  const stopPreview = () => {
+    previewText = ''
+    if (previewRec) {
+      try {
+        previewRec.abort()
+      } catch {
+        /* noop */
+      }
+      previewRec = null
+    }
+  }
+
+  const startPreview = () => {
+    stopPreview()
+    const Ctor =
+      typeof window !== 'undefined' &&
+      ((window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition)
+    if (!Ctor) return
+    try {
+      const r = new Ctor()
+      r.continuous = true
+      r.interimResults = true
+      r.lang = useStore.getState().sttLang
+      r.onresult = (e: any) => {
+        if (!pttActive) return
+        let line = ''
+        for (let i = 0; i < e.results.length; i++) {
+          const chunk = (e.results[i][0].transcript as string).trim()
+          if (chunk) line = line ? `${line} ${chunk}` : chunk
+        }
+        if (line && line !== previewText) {
+          previewText = line
+          h.onPartial(line)
+        }
+      }
+      r.onerror = () => {
+        /* preview is best-effort only */
+      }
+      r.start()
+      previewRec = r
+    } catch {
+      /* ignore preview errors */
+    }
+  }
 
   /**
    * Transcripts become turns here rather than one-per-segment.
@@ -448,11 +581,16 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
   const transcribe = async (blob: Blob) => {
     const mode = h.mode()
     if (mode === 'deaf') return
+    if (mode === 'wake' && !flushAfterDrain) return
+    h.onTranscribing?.(true)
     const t0 = performance.now()
     try {
       const res = await fetch(`${BRIDGE_HTTP_URL}/stt`, {
         method: 'POST',
-        headers: { 'content-type': blob.type || 'audio/webm' },
+        headers: {
+          'content-type': blob.type || 'audio/webm',
+          'x-stt-lang': useStore.getState().sttLang === 'te-IN' ? 'te' : 'en',
+        },
         body: blob,
       })
       diag.idleMs = Math.round(performance.now() - t0)
@@ -481,7 +619,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       diag.heard = said
       diag.heardAt = Date.now()
 
-      if (mode === 'wake') {
+      if (mode === 'wake' && !flushAfterDrain) {
         if (WAKE.test(said) && Date.now() - lastWake > WAKE_DEBOUNCE) {
           lastWake = Date.now()
           diag.wakes++
@@ -496,7 +634,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
 
       // Not a turn yet — a piece of one. The assembler decides when the thought
       // is finished, reading the words and whether the room is still noisy.
-      assemble.feed(said, vad?.meter().speaking ?? false)
+      assemble.feed(said, pttActive || (vad?.meter().speaking ?? false))
     } catch (err) {
       diag.restarts++
       diag.lastError = String(err)
@@ -512,8 +650,13 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       while (pendingAudio.length) {
         await transcribe(pendingAudio.shift()!)
       }
+      if (flushAfterDrain) {
+        flushAfterDrain = false
+        assemble.flush()
+      }
     } finally {
       draining = false
+      h.onTranscribing?.(false)
     }
   }
 
@@ -542,16 +685,9 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       pendingAudio.push(blob)
       void drain()
     },
-    onLevel: (v) => {
-      // Only paint the live level while actually listening for a command, so a
-      // dormant reactor stays calm and does not twitch at every room noise.
-      const mode = h.mode()
-      if (mode !== 'command') return
-      // Never over the assembled text. This used to run unconditionally and
-      // overwrote a half-built sentence with an ellipsis sixty times a second,
-      // so a pause looked like the interface had forgotten what you just said.
-      if (assemble.held()) return
-      h.onPartial(v > 0.04 ? '…' : '')
+    onLevel: () => {
+      // Live audio level is shown by the mini glass card's red waveform bars;
+      // avoid overwriting captions with a placeholder ellipsis.
     },
     onError: (message) => {
       diag.lastError = 'capture'
@@ -577,9 +713,25 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
   return {
     stop: () => {
       clearInterval(guardPoll)
+      stopPreview()
       assemble.cancel()
       vad?.stop()
       diag.running = false
+    },
+    setPushToTalk: (active) => {
+      pttActive = active
+      vad?.setPushToTalk(active)
+      if (active) startPreview()
+      else stopPreview()
+    },
+    flush: () => {
+      flushAfterDrain = true
+      vad?.flush()
+      if (!draining && !pendingAudio.length) {
+        flushAfterDrain = false
+        assemble.flush()
+        h.onTranscribing?.(false)
+      }
     },
     live: () => vad?.live() ?? false,
   }
@@ -616,7 +768,12 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
   let barged = false
   let lastWake = 0
   let lastAlive = Date.now()
+  let activeLang = useStore.getState().sttLang
   let silenceTimer: ReturnType<typeof setTimeout> | null = null
+  let pttActive = false
+  let finalizedUpTo = 0
+  const consumedByIdx = new Map<number, string>()
+  const latestInterimByIdx = new Map<number, string>()
 
   /** Same assembly rules as the premium path — a pause is not a full stop. */
   const assemble = makeAssembler({
@@ -638,6 +795,15 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     silenceTimer = null
   }
 
+  const markInterimConsumed = () => {
+    for (const [idx, rawText] of latestInterimByIdx) {
+      if (idx >= finalizedUpTo && rawText) {
+        consumedByIdx.set(idx, rawText)
+      }
+    }
+    latestInterimByIdx.clear()
+  }
+
   const reset = () => {
     clearSilence()
     settled = ''
@@ -647,6 +813,7 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
   }
 
   const emit = () => {
+    markInterimConsumed()
     const text = `${settled} ${interim}`.replace(/\s+/g, ' ').trim()
     const mode = h.mode()
     reset()
@@ -676,11 +843,10 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     assemble.feed(text, false)
   }
 
-  const bumpSilence = () => {
+  const bumpSilence = (fast = false) => {
     clearSilence()
-    // Endpoint on a short quiet gap; the ElevenLabs path tunes this more
-    // finely, but a fixed window is plenty for the fallback.
-    silenceTimer = setTimeout(emit, 900)
+    // Commit fast once a final chunk arrives with no interim tail.
+    silenceTimer = setTimeout(emit, fast ? 350 : 650)
   }
 
   const onResult = (e: any) => {
@@ -693,12 +859,26 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     }
     let fresh = ''
     interim = ''
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const chunk = e.results[i][0].transcript as string
-      if (e.results[i].isFinal) fresh += chunk
-      else interim += chunk
+    latestInterimByIdx.clear()
+    const startIdx = Math.max(e.resultIndex ?? 0, finalizedUpTo)
+    for (let i = startIdx; i < e.results.length; i++) {
+      const rawChunk = (e.results[i][0].transcript as string).trim()
+      const isFinal = Boolean(e.results[i].isFinal)
+      const prevConsumed = consumedByIdx.get(i)
+      const chunk = prevConsumed
+        ? stripConsumedPrefix(rawChunk, prevConsumed)
+        : rawChunk
+      if (isFinal) {
+        consumedByIdx.delete(i)
+        finalizedUpTo = Math.max(finalizedUpTo, i + 1)
+      } else if (rawChunk) {
+        latestInterimByIdx.set(i, rawChunk)
+      }
+      if (!chunk) continue
+      if (isFinal) fresh = fresh ? `${fresh} ${chunk}` : chunk
+      else interim = interim ? `${interim} ${chunk}` : chunk
     }
-    const heard = `${settled}${fresh} ${interim}`.replace(/\s+/g, ' ').trim()
+    const heard = `${settled} ${fresh} ${interim}`.replace(/\s+/g, ' ').trim()
     if (!heard) return
     if (isEcho(`${fresh} ${interim}`, speakingNow())) {
       interim = ''
@@ -706,11 +886,12 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     }
 
     if (mode === 'wake') {
-      settled += fresh
+      settled = `${settled} ${fresh}`.replace(/\s+/g, ' ').trim()
       if (WAKE.test(heard) && Date.now() - lastWake > WAKE_DEBOUNCE) {
         lastWake = Date.now()
         diag.wakes++
         const trailing = afterWake(heard)
+        markInterimConsumed()
         reset()
         h.onWake(trailing)
       } else if (settled.length > 400) {
@@ -719,32 +900,21 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
       return
     }
 
-    settled += fresh
+    settled = `${settled} ${fresh}`.replace(/\s+/g, ' ').trim()
     const full = `${settled} ${interim}`.replace(/\s+/g, ' ').trim()
-    if (!started || (mode === 'guard' && !barged)) {
-      const words = full.split(/\s+/).filter(Boolean).length
-      if (mode === 'guard') {
-        // An override word cuts through everything below it — "stop" has to
-        // work on the first syllable or it is not a stop button.
-        if (!OVERRIDE.test(full)) {
-          // His own first syllable, same as the premium path. This engine has
-          // no energy gate, so without the clock the only defence is the word
-          // count below, and a single clear word is exactly what leaks first.
-          const since = speakingSince()
-          if (since && Date.now() - since < SELF_GUARD_MS) {
-            diag.selfGuarded++
-            return
-          }
-          // Two words before this engine believes an interruption. The energy
-          // path can be instant because it triggers on loudness the canceller
-          // has already had a pass at; here the evidence is a transcript of
-          // audio that includes his own playback, and one word of that is not
-          // evidence of anything.
-          if (words < 2) return
-        }
+    if (mode === 'guard' && !barged) {
+      // While JARVIS is thinking or speaking, only explicit override/wake words
+      // ("stop", "wait", "jarvis", "cancel") may interrupt — never let leaked
+      // speaker playback trigger a false barge-in and loop back as a command.
+      if (!OVERRIDE.test(full)) {
+        reset()
+        return
       }
       started = true
-      if (mode === 'guard') barged = true
+      barged = true
+      h.onSpeechStart()
+    } else if (!started) {
+      started = true
       h.onSpeechStart()
     }
     diag.dropped = ''
@@ -752,15 +922,21 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
     // may be an earlier half of it held by the assembler.
     const carried = assemble.held()
     h.onPartial(carried ? `${carried} ${full}` : full)
-    bumpSilence()
+    if (!pttActive) {
+      bumpSilence(Boolean(fresh) && !interim)
+    }
   }
 
   const spin = () => {
     if (stopped || running) return
+    finalizedUpTo = 0
+    consumedByIdx.clear()
+    latestInterimByIdx.clear()
     rec = new Ctor()
     rec.continuous = true
     rec.interimResults = true
-    rec.lang = 'en-GB'
+    activeLang = useStore.getState().sttLang
+    rec.lang = activeLang
     rec.onstart = () => {
       running = true
       diag.running = true
@@ -797,6 +973,14 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
   // gone quiet on us — tear it down and build a fresh one.
   const health = setInterval(() => {
     if (stopped) return
+    if (useStore.getState().sttLang !== activeLang && rec) {
+      try {
+        rec.abort()
+      } catch {
+        /* ignore */
+      }
+      return
+    }
     const idle = Date.now() - lastAlive
     diag.idleMs = idle
     if (idle < 15000) return
@@ -825,6 +1009,16 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
       } catch {
         /* noop */
       }
+    },
+    setPushToTalk: (active) => {
+      pttActive = active
+      if (active) clearSilence()
+    },
+    flush: () => {
+      pttActive = false
+      clearSilence()
+      emit()
+      assemble.flush()
     },
     live: () => running,
   }

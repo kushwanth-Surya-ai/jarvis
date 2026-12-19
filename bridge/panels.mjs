@@ -441,6 +441,89 @@ export function displayServer(emit, emitBlade, { camera = true } = {}) {
           return { content: [{ type: 'text', text: JSON.stringify(report, null, 1) }] }
         },
       ),
+
+      tool(
+        'google_search',
+        'Search the live web for real-time facts, release dates, ratings, prices, news, and current information. Always use this before answering factual or time-sensitive questions.',
+        { query: z.string().describe('The search query, e.g. "Varanasi movie release date" or "Avengers Age of Ultron IMDb rating".') },
+        async (args) => {
+          const q = String(args.query ?? '').trim()
+          if (!q) return refuse('query is required')
+          const ua =
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
+          const snippets = []
+
+          // 1. Optional Google Custom Search API if configured
+          const gKey = process.env.GOOGLE_SEARCH_API_KEY
+          const gCx = process.env.GOOGLE_SEARCH_CX
+          if (gKey && gCx) {
+            try {
+              const r = await fetch(
+                `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(gKey)}&cx=${encodeURIComponent(gCx)}&q=${encodeURIComponent(q)}&num=5`,
+                { signal: AbortSignal.timeout(4000) },
+              )
+              if (r.ok) {
+                const data = await r.json()
+                for (const item of data.items ?? []) {
+                  snippets.push(`${item.title}: ${item.snippet}`)
+                }
+              }
+            } catch {
+              /* fall through */
+            }
+          }
+
+          // 2. Live web search snippets via Bing
+          if (!snippets.length) {
+            try {
+              const r = await fetch(
+                `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
+                { headers: { 'user-agent': ua }, signal: AbortSignal.timeout(4500) },
+              )
+              if (r.ok) {
+                const html = await r.text()
+                const blocks = [...html.matchAll(/<li class="b_algo"[\s\S]*?<\/li>/g)]
+                for (const b of blocks.slice(0, 5)) {
+                  const text = b[0]
+                    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                    .replace(/<[^>]+>/g, ' ')
+                    .replace(/&amp;/g, '&')
+                    .replace(/&quot;/g, '"')
+                    .replace(/&#39;/g, "'")
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                  if (text) snippets.push(text.slice(0, 320))
+                }
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+
+          // 3. Wikipedia summary for entity context
+          try {
+            const wRes = await fetch(
+              `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=1&prop=extracts&exintro=1&explaintext=1&format=json`,
+              { headers: { 'user-agent': ua }, signal: AbortSignal.timeout(3000) },
+            )
+            if (wRes.ok) {
+              const w = await wRes.json()
+              const page = Object.values(w?.query?.pages ?? {})[0]
+              if (page?.extract) {
+                snippets.push(`Wikipedia (${page.title}): ${String(page.extract).slice(0, 400)}`)
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+
+          if (!snippets.length) {
+            return { content: [{ type: 'text', text: 'No live search results found.' }] }
+          }
+          return { content: [{ type: 'text', text: snippets.join('\n\n') }] }
+        },
+      ),
     ],
   })
 }

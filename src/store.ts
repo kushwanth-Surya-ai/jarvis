@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { DataWidgetData } from './lib/dataWidgets'
 
 export type Phase =
   | 'offline'   // waiting for the click that unlocks audio
@@ -240,8 +241,19 @@ type State = {
   expandedBlade: string | null
   /** JARVIS's control over his own appearance. UI_DEFAULTS == the stock look. */
   ui: UiState
+  /** Speech recognition language ('en-IN' or 'te-IN'). */
+  sttLang: 'en-IN' | 'te-IN'
+  /** Refined voice transcript awaiting human Enter/Esc approval. */
+  draftText: string
+  awaitingApproval: boolean
+  transcribing: boolean
+  dataWidget: DataWidgetData | null
 
   setVoice: (v: string) => void
+  setSttLang: (lang: 'en-IN' | 'te-IN') => void
+  setDraft: (text: string, awaitingApproval?: boolean) => void
+  setTranscribing: (t: boolean) => void
+  setDataWidget: (w: DataWidgetData | null) => void
   setGestures: (on: boolean) => void
   setLooking: (why: string | null) => void
   setBootNote: (n: string) => void
@@ -287,8 +299,18 @@ export const useStore = create<State>((set) => ({
   expandedBlade: null,
   bootNote: '',
   ui: defaultUi(),
+  sttLang: 'en-IN',
+  draftText: '',
+  awaitingApproval: false,
+  transcribing: false,
+  dataWidget: null,
 
   setVoice: (voice) => set({ voice }),
+  setSttLang: (sttLang) => set({ sttLang }),
+  setDraft: (draftText, awaitingApproval = false) =>
+    set({ draftText, awaitingApproval }),
+  setTranscribing: (transcribing) => set({ transcribing }),
+  setDataWidget: (dataWidget) => set({ dataWidget }),
   setGestures: (gestures) => set({ gestures }),
   setLooking: (looking) => set({ looking }),
   setBootNote: (bootNote) => set({ bootNote }),
@@ -408,7 +430,8 @@ export const useStore = create<State>((set) => ({
       // screen, and leaving a full-height article standing while the cards
       // around it vanish is the interface arguing with the instruction.
       const blades = what === 'transcript' ? s.blades : []
-      const cleared = { panels, turns, blades, focusedBlade: null, expandedBlade: null }
+      const dataWidget = what === 'transcript' ? s.dataWidget : null
+      const cleared = { panels, turns, blades, dataWidget, focusedBlade: null, expandedBlade: null }
       return what === 'all'
         ? { ...cleared, caption: '', activeTool: null }
         : cleared
@@ -421,7 +444,7 @@ export const phaseColor: Record<Phase, string> = {
   boot: '#17b3b3',
   dormant: '#12908f',
   waking: '#5cf2ef',
-  listening: '#19d8d2',
+  listening: '#ff3b30',
   thinking: '#f0a93c',
   tooling: '#a97bff',
   speaking: '#3ef2a8',

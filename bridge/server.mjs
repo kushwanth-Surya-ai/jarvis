@@ -17,13 +17,124 @@
 
 import { WebSocketServer } from 'ws'
 import { query } from '@anthropic-ai/claude-agent-sdk'
+import { createAntigravitySession } from './antigravity.mjs'
+import { lookupCard, readCachedImage } from './google_bridge.mjs'
+import { prewarmTopEntities, resolvePronouns, routeTier0 } from './router.mjs'
+import { isOllamaReady, streamOllamaGrounded } from './ollama.mjs'
+import {
+  parseMacAction,
+  refreshMacIndex,
+  resolvePendingMacConfirm,
+  runMacAction,
+} from './mac_actions.mjs'
+import {
+  buildGalleryCard,
+  filterGalleryItems,
+  parseGalleryCommand,
+  saveOrApplyGalleryImage,
+  searchPersonalPhotos,
+  searchWebGallery,
+} from './gallery.mjs'
 import { displayServer } from './panels.mjs'
 import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
 import { homedir, tmpdir } from 'node:os'
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { execFile, spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+const execFileAsync = promisify(execFile)
+
+const LOCAL_STT_PYTHON = join(homedir(), '.jarvis', 'stt-venv', 'bin', 'python')
+const LOCAL_STT_SCRIPT = fileURLToPath(
+  new URL('./stt_worker.py', import.meta.url),
+)
+const localSttAvailable =
+  existsSync(LOCAL_STT_PYTHON) && existsSync(LOCAL_STT_SCRIPT)
+
+let sttWorker = null
+let sttSeq = 0
+const sttPending = new Map()
+const topicImgCache = new Map()
+
+function ensureLocalStt() {
+  if (!localSttAvailable) return null
+  if (sttWorker && !sttWorker.killed) return sttWorker
+  const proc = spawn(LOCAL_STT_PYTHON, [LOCAL_STT_SCRIPT], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: process.env,
+  })
+  const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+  rl.on('line', (line) => {
+    try {
+      const msg = JSON.parse(line)
+      if (msg.event === 'ready') {
+        console.log(`[jarvis] local faster-whisper STT ready (${msg.model})`)
+        return
+      }
+      if (msg.error) {
+        console.error(`[jarvis] stt_worker error: ${msg.error}`)
+      }
+      const slot = sttPending.get(msg.id)
+      if (slot) {
+        sttPending.delete(msg.id)
+        slot.resolve(msg.text || '')
+      }
+    } catch {
+      /* ignore */
+    }
+  })
+  proc.stderr.on('data', (chunk) => {
+    const s = chunk.toString().trim()
+    if (s) console.error(`[jarvis] stt_worker stderr: ${s}`)
+  })
+  proc.on('error', (err) => {
+    console.error(`[jarvis] stt_worker spawn error: ${err.message}`)
+  })
+  proc.on('close', () => {
+    if (sttWorker === proc) sttWorker = null
+    for (const [, slot] of sttPending) slot.resolve('')
+    sttPending.clear()
+  })
+  sttWorker = proc
+  return proc
+}
+
+if (localSttAvailable && !elevenKey()) {
+  ensureLocalStt()
+}
+
+async function transcribeLocal(audioBuf, ext, language) {
+  const proc = ensureLocalStt()
+  if (!proc) throw new Error('local STT unavailable')
+  const audioPath = join(tmpdir(), `jarvis-stt-${randomUUID()}.${ext}`)
+  await writeFile(audioPath, audioBuf)
+  try {
+    const id = ++sttSeq
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        sttPending.delete(id)
+        resolve('')
+      }, 15_000)
+      sttPending.set(id, {
+        resolve: (txt) => {
+          clearTimeout(timer)
+          resolve(txt)
+        },
+      })
+      proc.stdin.write(
+        JSON.stringify({ id, path: audioPath, language: language || null }) +
+          '\n',
+      )
+    })
+  } finally {
+    await unlink(audioPath).catch(() => {})
+  }
+}
 import { isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { openRemote, proxyError, vetTarget, PROXY_UA } from './net.mjs'
 import { probeUrl, renderPage } from './page.mjs'
@@ -178,6 +289,11 @@ const DISABLED = new Set(
  * — claude-sonnet-5 is noticeably snappier on camera if Opus feels slow.
  */
 const MODEL = process.env.JARVIS_MODEL ?? 'claude-opus-5'
+const BRAIN =
+  process.argv.includes('--antigravity') ||
+  process.env.JARVIS_BRAIN === 'antigravity'
+    ? 'antigravity'
+    : 'claude'
 
 /**
  * How hard the model thinks before answering.
@@ -392,6 +508,11 @@ const PROMPT_BLADES = `The blades — the ONLY surface:
 - Anything visual the user asked for goes here: an image, an article to read, a
   video, a page to study, a screenshot you took, a list, a figure. If they asked
   to see it, open it.
+- Whenever an answer includes numbers, prices, percentages, metrics,
+  comparisons, timelines, or structured data, call \`display\` to visualize it
+  with crisp KPI number cards, formatted digits ($19.99/mo, 42%), comparison
+  bars, or tables on a blade — keep spoken prose brief and let the widget show
+  the numbers.
 - Blades stack, newest in front, and they can be pulled forward, dragged,
   resized, scrolled or thrown full screen — by hand or by mouse. So a second
   blade does not destroy the first, and a long article is meant to be read in
@@ -471,6 +592,9 @@ const PROMPT_EYES = `Your eyes:
 `
 const PROMPT_TOOLS = `Using tools:
 - You have real tools on this machine. Use them rather than guessing.
+- For ANY factual, current, release-date, rating, pricing, weather, news, or
+  post-cutoff question, ALWAYS call \`google_search\` or \`WebSearch\` first to
+  verify live data — NEVER guess dates, prices, or ratings from memory.
 - Never narrate that you're about to use one. No "Let me search for that" or
   "I'll check that now" — go silent, use it, then answer. The user sees a
   spinner; they don't need commentary.
@@ -479,7 +603,9 @@ const PROMPT_TOOLS = `Using tools:
   is read out loud, and a URL becomes "aitch tee tee pee colon slash slash".
   Put the source in the panel as a short tag like "REUTERS" instead.
 - If a tool fails or isn't connected, one plain sentence saying so.
-- If you don't know, say you don't know.`
+- If you don't know, say you don't know.
+- User input comes from speech-to-text and may contain minor phonetic artifacts; infer the intended request cleanly without mentioning transcription errors.
+- If the user speaks or writes in Telugu (or asks you to speak in Telugu), reply in natural, polite conversational Telugu using Telugu script, keeping sentences concise for speech.`
 
 const SYSTEM_PROMPT = [
   PROMPT_CORE,
@@ -741,8 +867,15 @@ const handleRequest = async (req, res) => {
     // without one it falls back to the browser's own recogniser and voice, so a
     // student with nothing configured still has a working assistant.
     const eleven = Boolean(elevenKey())
+    const macSay = process.platform === 'darwin'
     res.writeHead(200, { ...cors, 'content-type': 'application/json' })
-    return res.end(JSON.stringify({ ok: true, tts: eleven, stt: eleven }))
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        tts: eleven || macSay,
+        stt: eleven || localSttAvailable,
+      }),
+    )
   }
 
   // Serve local image files to the page. Screenshots and generated art land on
@@ -790,6 +923,45 @@ const handleRequest = async (req, res) => {
     }
   }
 
+  if (req.method === 'GET' && req.url?.startsWith('/local-img')) {
+    try {
+      const u = new URL(req.url, 'http://127.0.0.1')
+      const reqPath = u.searchParams.get('path') || ''
+      const picsRoot = resolve(process.env.JARVIS_PICTURES_DIR || join(homedir(), 'Pictures'))
+      const abs = resolve(reqPath)
+      if (!abs.startsWith(picsRoot + '/') && abs !== picsRoot) {
+        res.writeHead(403, cors)
+        return res.end('forbidden')
+      }
+      if (!existsSync(abs)) {
+        res.writeHead(404, cors)
+        return res.end('not found')
+      }
+      const ext = abs.split('.').pop()?.toLowerCase() ?? 'jpg'
+      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
+      res.writeHead(200, { ...cors, 'Content-Type': mime, 'Cache-Control': 'private, max-age=300' })
+      return res.end(readFileSync(abs))
+    } catch {
+      res.writeHead(400, cors)
+      return res.end('bad request')
+    }
+  }
+
+  if (req.method === 'GET' && req.url?.startsWith('/cache/img/')) {
+    const id = req.url.slice('/cache/img/'.length).split('?')[0]
+    const cached = readCachedImage(id)
+    if (!cached) {
+      res.writeHead(404, cors)
+      return res.end('not found')
+    }
+    res.writeHead(200, {
+      ...cors,
+      'content-type': cached.ct,
+      'cache-control': 'public, max-age=86400',
+    })
+    return res.end(cached.buf)
+  }
+
   // Remote images, fetched here so the page never talks to the wider web. The
   // renderer rewrites every http(s) <img src> in a panel to this endpoint.
   if (req.method === 'GET' && req.url?.startsWith('/img?')) {
@@ -806,6 +978,239 @@ const handleRequest = async (req, res) => {
       return res.end(err.message ?? 'proxy failed')
     }
     return
+  }
+
+  // Topic image lookup: runs iTunes (for media), Wikipedia pageimages, and Bing
+  // image search in parallel, with an in-memory cache so repeated/prewarmed
+  // lookups return in <5ms.
+  if (req.method === 'GET' && req.url?.startsWith('/topic-img?')) {
+    const q = new URL(req.url, 'http://x').searchParams.get('q')?.trim() ?? ''
+    if (!q) {
+      res.writeHead(400, cors)
+      return res.end('missing q')
+    }
+
+    const cacheKey = q.toLowerCase()
+    const cached = topicImgCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) {
+      res.writeHead(200, {
+        ...cors,
+        'content-type': cached.ct,
+        'cache-control': 'public, max-age=3600',
+      })
+      return res.end(cached.buf)
+    }
+
+    const CHROME_UA =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
+
+    const fetchImgBuf = async (url) => {
+      const r = await fetch(url, {
+        headers: { 'user-agent': CHROME_UA },
+        signal: AbortSignal.timeout(3500),
+      })
+      if (!r.ok) return null
+      const ct = r.headers.get('content-type') || ''
+      if (!ct.startsWith('image/')) return null
+      return { ct, buf: Buffer.from(await r.arrayBuffer()) }
+    }
+
+    try {
+      let result = null
+      const isMediaQuery = /\b(?:movie|film|album|song|soundtrack|app)\b/i.test(q)
+
+      const itunesTask = isMediaQuery
+        ? fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&limit=3`,
+            { headers: { 'user-agent': PROXY_UA }, signal: AbortSignal.timeout(2500) },
+          )
+            .then((r) => (r.ok ? r.json() : null))
+            .then((it) => {
+              const art = it?.results?.find((r) => r?.artworkUrl100)?.artworkUrl100
+              return art ? fetchImgBuf(art.replace('100x100bb', '600x600bb')) : null
+            })
+            .catch(() => null)
+        : Promise.resolve(null)
+
+      const wikiTask = fetch(
+        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(q.replace(/\s+/g, '_'))}`,
+        { headers: { 'user-agent': CHROME_UA }, signal: AbortSignal.timeout(2500) },
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then(async (sum) => {
+          const exactThumb = sum?.originalimage?.source || sum?.thumbnail?.source
+          if (exactThumb) return fetchImgBuf(exactThumb)
+          const r2 = await fetch(
+            'https://en.wikipedia.org/w/api.php?action=query&generator=search' +
+              `&gsrsearch=${encodeURIComponent(q)}&gsrlimit=1&prop=pageimages` +
+              '&piprop=thumbnail&pithumbsize=500&format=json',
+            { headers: { 'user-agent': CHROME_UA }, signal: AbortSignal.timeout(2500) },
+          )
+          if (!r2.ok) return null
+          const meta = await r2.json()
+          const page = Object.values(meta?.query?.pages ?? {})[0]
+          return page?.thumbnail?.source ? fetchImgBuf(page.thumbnail.source) : null
+        })
+        .catch(() => null)
+
+      const bingTask = fetch(
+        `https://www.bing.com/images/search?q=${encodeURIComponent(q)}&first=1`,
+        { headers: { 'user-agent': CHROME_UA }, signal: AbortSignal.timeout(3000) },
+      )
+        .then((r) => (r.ok ? r.text() : ''))
+        .then(async (html) => {
+          if (!html) return null
+          const matches = [...html.matchAll(/murl&quot;:&quot;(https?:\/\/[^&]+?)&quot;/g)]
+          for (const m of matches.slice(0, 3)) {
+            if (m[1]) {
+              const img = await fetchImgBuf(m[1]).catch(() => null)
+              if (img) return img
+            }
+          }
+          return null
+        })
+        .catch(() => null)
+
+      const [itRes, wikiRes, bingRes] = await Promise.all([itunesTask, wikiTask, bingTask])
+      result = (isMediaQuery ? itRes || wikiRes || bingRes : wikiRes || bingRes || itRes) ?? null
+
+      // Fallback: Bing Thumbnail CDN
+      if (!result) {
+        try {
+          result = await fetchImgBuf(
+            `https://tse2.mm.bing.net/th?q=${encodeURIComponent(q)}&w=400&h=400&c=7&rs=1&p=0`,
+          )
+        } catch {
+          /* try next source */
+        }
+      }
+
+      // 4. Optional Gemini image generation fallback if GEMINI_API_KEY is set
+      const gemKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY
+      if (!result && gemKey) {
+        try {
+          const gRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key=${encodeURIComponent(gemKey)}`,
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: `Clean minimal sci-fi icon or visual card for: ${q}` }] }],
+                generationConfig: { responseModalities: ['IMAGE'] },
+              }),
+              signal: AbortSignal.timeout(8000),
+            },
+          )
+          if (gRes.ok) {
+            const gData = await gRes.json()
+            const part = gData?.candidates?.[0]?.content?.parts?.find((p) => p?.inlineData?.data)
+            if (part?.inlineData?.data) {
+              result = {
+                ct: part.inlineData.mimeType || 'image/png',
+                buf: Buffer.from(part.inlineData.data, 'base64'),
+              }
+            }
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+
+      if (!result) {
+        res.writeHead(404, cors)
+        return res.end('no image')
+      }
+      if (topicImgCache.size > 40) {
+        topicImgCache.delete(topicImgCache.keys().next().value)
+      }
+      topicImgCache.set(cacheKey, { ...result, at: Date.now() })
+      res.writeHead(200, {
+        ...cors,
+        'content-type': result.ct,
+        'cache-control': 'public, max-age=3600',
+      })
+      return res.end(result.buf)
+    } catch {
+      if (res.headersSent) return res.destroy()
+      res.writeHead(404, cors)
+      return res.end('topic image unavailable')
+    }
+  }
+
+  // Fast Google/Bing/Wikipedia instant-answer endpoint (<500ms) so factual
+  // queries populate the HUD DataWidget immediately while the LLM streams.
+  if (req.method === 'GET' && req.url?.startsWith('/instant?')) {
+    const q = new URL(req.url, 'http://x').searchParams.get('q')?.trim() ?? ''
+    if (!q) {
+      res.writeHead(400, cors)
+      return res.end(JSON.stringify({ answer: '' }))
+    }
+    const CHROME_UA =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
+    try {
+      const [wikiRes, bingRes] = await Promise.allSettled([
+        fetch(
+          `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=1&prop=extracts&exintro=1&explaintext=1&format=json`,
+          { headers: { 'user-agent': CHROME_UA }, signal: AbortSignal.timeout(1800) },
+        ).then((r) => (r.ok ? r.json() : null)),
+        fetch(`https://www.bing.com/search?q=${encodeURIComponent(q)}`, {
+          headers: { 'user-agent': CHROME_UA },
+          signal: AbortSignal.timeout(2000),
+        }).then((r) => (r.ok ? r.text() : '')),
+      ])
+
+      let subject = ''
+      let answer = ''
+
+      if (wikiRes.status === 'fulfilled' && wikiRes.value) {
+        const page = Object.values(wikiRes.value?.query?.pages ?? {})[0]
+        if (page?.extract) {
+          subject = page.title || ''
+          const sentences = String(page.extract).replace(/\s+/g, ' ').trim()
+          answer = sentences.slice(0, 380)
+        }
+      }
+
+      if (bingRes.status === 'fulfilled' && bingRes.value) {
+        const html = bingRes.value
+        const firstAlgo = html.match(/<li class="b_algo"[\s\S]*?<\/li>/)?.[0]
+        const snippet = firstAlgo
+          ? firstAlgo
+              .replace(/<cite[\s\S]*?<\/cite>/gi, ' ')
+              .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+              .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/&nbsp;/gi, ' ')
+              .replace(/&amp;/g, '&')
+              .replace(/&quot;/g, '"')
+              .replace(/&#39;|&rsquo;/gi, "'")
+              .replace(/&[a-z]+;/gi, ' ')
+              .replace(/https?:\/\/\S+/gi, ' ')
+              .replace(/\b[a-z0-9.-]+\.(?:org|com|net|io|ai|co|in|uk)\b(?:\s*›\s*\S+)*/gi, ' ')
+              .replace(/^[^.!?]{0,80}?\s[-–|]\s*(?:Wikipedia|IMDb|Britannica|Forbes|Bloomberg|TechCrunch|The Verge)\b\s*/i, '')
+              .replace(/\b(?:Wikipedia|IMDb)\b\s*/gi, '')
+              .replace(/\s*…\s*Read more\b/gi, '')
+              .replace(/\s+/g, ' ')
+              .trim()
+          : ''
+        // Prefer Bing snippet for time-sensitive queries (release/price/rating),
+        // otherwise keep clean Wikipedia summary when available.
+        if (
+          snippet &&
+          (!answer || /\b(?:release|price|cost|rating|imdb|202\d|when|how much)\b/i.test(q))
+        ) {
+          answer = snippet.slice(0, 380)
+        }
+      }
+
+      if (!subject) subject = q
+
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ subject, answer }))
+    } catch {
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ subject: '', answer: '' }))
+    }
   }
 
   // The same, for video and audio. Separate from /img because the limits and
@@ -866,7 +1271,8 @@ const handleRequest = async (req, res) => {
 
   if (req.method === 'POST' && req.url === '/tts') {
     const key = elevenKey()
-    if (!key) {
+    const useMacSay = !key && process.platform === 'darwin'
+    if (!key && !useMacSay) {
       res.writeHead(503, cors)
       return res.end('no elevenlabs key')
     }
@@ -899,6 +1305,37 @@ const handleRequest = async (req, res) => {
       res.writeHead(400, cors)
       return res.end('no text')
     }
+    const isTelugu = /[\u0C00-\u0C7F]/.test(text)
+    if (useMacSay) {
+      const wavPath = join(tmpdir(), `jarvis-tts-${randomUUID()}.wav`)
+      const macVoice = isTelugu
+        ? process.env.JARVIS_TELUGU_VOICE || 'Geeta'
+        : process.env.JARVIS_MAC_VOICE || 'Daniel'
+      try {
+        await execFileAsync('say', [
+          '-v',
+          macVoice,
+          '-o',
+          wavPath,
+          '--file-format=WAVE',
+          '--data-format=LEI16@22050',
+          text,
+        ])
+        const wav = await readFile(wavPath)
+        res.writeHead(200, {
+          ...cors,
+          'content-type': 'audio/wav',
+          'cache-control': 'no-store',
+        })
+        return res.end(wav)
+      } catch (err) {
+        console.error('[jarvis] macOS say tts error:', err)
+        res.writeHead(502, cors)
+        return res.end('tts failed')
+      } finally {
+        await unlink(wavPath).catch(() => {})
+      }
+    }
     try {
       const upstream = await fetch(
         `https://api.elevenlabs.io/v1/text-to-speech/${VOICE_ID}/stream` +
@@ -911,9 +1348,12 @@ const handleRequest = async (req, res) => {
           headers: { 'xi-api-key': key, 'content-type': 'application/json' },
           body: JSON.stringify({
             text,
-            // Flash is the low-latency model — a conversation needs speed more
-            // than it needs the last few percent of quality.
-            model_id: 'eleven_flash_v2_5',
+            // Flash is the low-latency model for English; Multilingual v2
+            // handles Telugu and other non-English scripts properly.
+            model_id: isTelugu
+              ? process.env.JARVIS_ELEVENLABS_TELUGU_MODEL ||
+                'eleven_multilingual_v2'
+              : 'eleven_flash_v2_5',
             voice_settings: {
               stability: 0.4,
               similarity_boost: 0.75,
@@ -951,9 +1391,9 @@ const handleRequest = async (req, res) => {
   // touches this endpoint; this is only for the words.
   if (req.method === 'POST' && req.url === '/stt') {
     const key = elevenKey()
-    if (!key) {
+    if (!key && !localSttAvailable) {
       res.writeHead(503, cors)
-      return res.end('no elevenlabs key')
+      return res.end('no stt engine available')
     }
 
     const type = req.headers['content-type'] || 'audio/webm'
@@ -977,7 +1417,7 @@ const handleRequest = async (req, res) => {
     }
     // Silence, or a click. Nothing to transcribe, and calling out to the API
     // for it would only add latency to a non-answer.
-    if (size < 1200) {
+    if (size < 300) {
       res.writeHead(200, { ...cors, 'content-type': 'application/json' })
       return res.end(JSON.stringify({ text: '' }))
     }
@@ -993,6 +1433,21 @@ const handleRequest = async (req, res) => {
           : type.includes('wav')
             ? 'wav'
             : 'webm'
+
+      if (!key && localSttAvailable) {
+        const lang = req.headers['x-stt-lang']
+        const buf = Buffer.concat(chunks)
+        const text = await transcribeLocal(
+          buf,
+          ext,
+          typeof lang === 'string' ? lang : null,
+        )
+        console.log(
+          `[jarvis] stt (${lang || 'auto'}, ${buf.length}B ${ext}) -> ${JSON.stringify(text.trim())}`,
+        )
+        res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ text: text.trim() }))
+      }
       const form = new FormData()
       form.append('model_id', 'scribe_v1')
       form.append(
@@ -1072,6 +1527,14 @@ server.on('error', (err) => {
   process.exit(1)
 })
 await new Promise((resolve) => server.listen(PORT, HOST, resolve))
+prewarmTopEntities(lookupCard)
+setTimeout(() => {
+  try {
+    refreshMacIndex()
+  } catch {
+    /* ignore */
+  }
+}, 500)
 
 const LOOPBACK = HOST === '127.0.0.1' || HOST === '::1' || HOST === 'localhost'
 const bound = server.address()
@@ -1171,6 +1634,7 @@ wss.on('connection', (socket) => {
    * listener over there has already heard.
    */
   let answering = null
+  const sessionCtx = { turns: [], activeEntity: null }
   const sendTurn = (msg) => send({ ...msg, ask: answering })
 
   /**
@@ -1289,7 +1753,16 @@ wss.on('connection', (socket) => {
     if (!failed) sendTurn({ type: 'tool', name })
   }
 
-  const session = query({
+  const session =
+    BRAIN === 'antigravity'
+      ? createAntigravitySession({
+          prompt: userMessages(),
+          cwd: WORKSPACE,
+          model: process.env.JARVIS_MODEL,
+          allowWrites: ALLOW_WRITES,
+          systemPrompt: SYSTEM_PROMPT,
+        })
+      : query({
     prompt: userMessages(),
     options: {
       // Everything Claude Code has configured, plus the HUD as an in-process
@@ -1473,6 +1946,9 @@ wss.on('connection', (socket) => {
             // nothing to say — the HUD stops spinning and JARVIS stands there
             // silent. Say what happened instead.
             if (msg.subtype === 'success') {
+              console.log(
+                `[jarvis] answer: ${JSON.stringify((msg.result ?? '').slice(0, 180))}`,
+              )
               sendTurn({
                 type: 'done',
                 text: msg.result ?? '',
@@ -1541,6 +2017,12 @@ wss.on('connection', (socket) => {
       return
     }
 
+    if (msg.type === 'prefetch' && typeof msg.text === 'string') {
+      const resolvedQ = resolvePronouns(msg.text, sessionCtx.activeEntity)
+      void lookupCard(resolvedQ).catch(() => {})
+      return
+    }
+
     if (msg.type === 'ask' && typeof msg.text === 'string') {
       /**
        * Queued behind any interrupt that is still settling.
@@ -1557,14 +2039,316 @@ wss.on('connection', (socket) => {
        */
       const text = msg.text
       const id = typeof msg.id === 'string' ? msg.id : null
-      void settling.then(() => {
+      void settling.then(async () => {
         answering = id
+        const resolvedText = resolvePronouns(text, sessionCtx.activeEntity)
+        sessionCtx.turns.push({ role: 'user', text: resolvedText, ts: Date.now() })
+        if (sessionCtx.turns.length > 10) sessionCtx.turns = sessionCtx.turns.slice(-10)
+
+        if (sessionCtx.pendingMacConfirm && answering === id) {
+          try {
+            const confirmResult = await resolvePendingMacConfirm(
+              resolvedText,
+              sessionCtx,
+              id ?? undefined,
+            )
+            if (confirmResult && answering === id) {
+              if (confirmResult.card) {
+                send({ type: 'card', id, card: confirmResult.card })
+              }
+              sessionCtx.turns.push({ role: 'jarvis', text: confirmResult.answer, ts: Date.now() })
+              sendTurn({ type: 'text', delta: confirmResult.answer })
+              sendTurn({ type: 'done', text: confirmResult.answer, costUsd: 0 })
+              return
+            }
+          } catch (err) {
+            console.warn('[jarvis] mac_confirm failed:', err?.message ?? err)
+          }
+        }
+
+        const tier0 = routeTier0(resolvedText, sessionCtx)
+        if (tier0 && answering === id) {
+          sessionCtx.turns.push({ role: 'jarvis', text: tier0.answer, ts: Date.now() })
+          sendTurn({ type: 'text', delta: tier0.answer })
+          sendTurn({ type: 'done', text: tier0.answer, costUsd: 0 })
+          return
+        }
+
+        const macAction = parseMacAction(resolvedText)
+        if (macAction && answering === id) {
+          try {
+            const macResult = await runMacAction(macAction, sessionCtx, id ?? undefined)
+            if (macResult && answering === id) {
+              if (macResult.card) {
+                send({ type: 'card', id, card: macResult.card })
+              }
+              sessionCtx.turns.push({ role: 'jarvis', text: macResult.answer, ts: Date.now() })
+              sendTurn({ type: 'text', delta: macResult.answer })
+              sendTurn({ type: 'done', text: macResult.answer, costUsd: 0 })
+              return
+            }
+          } catch (err) {
+            console.warn('[jarvis] mac_actions failed:', err?.message ?? err)
+          }
+        }
+
+        if (sessionCtx.pendingGalleryConfirm && answering === id) {
+          const pending = sessionCtx.pendingGalleryConfirm
+          sessionCtx.pendingGalleryConfirm = null
+          if (/^(?:yes|yeah|confirm|ok|okay|proceed|save|set\s+it)[.!?]*$/i.test(resolvedText.trim())) {
+            try {
+              const dest = await saveOrApplyGalleryImage(pending.item, pending.action)
+              const ans =
+                pending.action === 'wallpaper'
+                  ? 'Wallpaper updated, sir.'
+                  : `Saved to ${dest}, sir.`
+              sendTurn({ type: 'text', delta: ans })
+              sendTurn({ type: 'done', text: ans, costUsd: 0 })
+              return
+            } catch {
+              const ans = 'I could not complete that image action, sir.'
+              sendTurn({ type: 'text', delta: ans })
+              sendTurn({ type: 'done', text: ans, costUsd: 0 })
+              return
+            }
+          }
+          const ans = 'Cancelled, sir.'
+          sendTurn({ type: 'text', delta: ans })
+          sendTurn({ type: 'done', text: ans, costUsd: 0 })
+          return
+        }
+
+        const galleryCmd = parseGalleryCommand(resolvedText, Boolean(sessionCtx.activeGallery))
+        if (galleryCmd && answering === id) {
+          try {
+            const replyGallery = (card, answer) => {
+              if (card) send({ type: 'card', id, card })
+              sessionCtx.turns.push({ role: 'jarvis', text: answer, ts: Date.now() })
+              sendTurn({ type: 'text', delta: answer })
+              sendTurn({ type: 'done', text: answer, costUsd: 0 })
+            }
+
+            if (galleryCmd.kind === 'gallery_show' || galleryCmd.kind === 'visual_answer') {
+              const q = galleryCmd.query
+              const personal = searchPersonalPhotos(q)
+              if (galleryCmd.personalOnly) {
+                if (personal.length === 0) {
+                  sessionCtx.activeGallery = { query: q, source: 'personal', allItems: [], activeFilter: 'all', selectedIndex: null, slideshow: false }
+                  const card = buildGalleryCard({
+                    requestId: id ?? 'gal',
+                    query: q,
+                    items: [],
+                    source: 'personal',
+                    summary: `No personal photos found for "${q}". Say "Show from web" to search public photos.`,
+                  })
+                  card.followUps = ['Show from web']
+                  replyGallery(card, `I found no personal photos of ${q}, sir. Would you like me to show web pictures instead?`)
+                  return
+                }
+                sessionCtx.activeGallery = { query: q, source: 'personal', allItems: personal, activeFilter: 'all', selectedIndex: null, slideshow: false }
+                replyGallery(buildGalleryCard({ requestId: id ?? 'gal', query: q, items: personal, source: 'personal' }), `Here are your ${q} pictures, sir.`)
+                return
+              }
+
+              const usePersonal = personal.length > 0 && galleryCmd.kind === 'gallery_show'
+              const items = usePersonal ? personal : await searchWebGallery(q, { limit: 12 })
+              const source = usePersonal ? 'personal' : 'web'
+              sessionCtx.activeGallery = { query: q, source, allItems: items, activeFilter: 'all', selectedIndex: null, slideshow: false }
+
+              let spoken = items.length > 0
+                ? `Here are ${q} pictures, sir.`
+                : `I couldn't find verified pictures for ${q}, sir.`
+
+              if (galleryCmd.kind === 'visual_answer') {
+                const infoCard = await lookupCard(`What is ${q}?`, id ?? undefined).catch(() => null)
+                if (infoCard?.summary) {
+                  spoken = infoCard.summary.split(/(?<=[.!?])\s+/).slice(0, 2).join(' ')
+                }
+              }
+
+              const card = buildGalleryCard({
+                requestId: id ?? 'gal',
+                query: q,
+                items,
+                source,
+                summary: spoken,
+              })
+              replyGallery(card, spoken)
+              return
+            }
+
+            if (sessionCtx.activeGallery) {
+              const g = sessionCtx.activeGallery
+              if (galleryCmd.kind === 'gallery_source') {
+                const items =
+                  galleryCmd.source === 'personal'
+                    ? searchPersonalPhotos(g.query)
+                    : await searchWebGallery(g.query, { limit: 12 })
+                g.source = galleryCmd.source
+                g.allItems = items
+                g.activeFilter = 'all'
+                g.selectedIndex = null
+                replyGallery(
+                  buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items, source: g.source }),
+                  items.length
+                    ? `Switched to ${g.source === 'personal' ? 'My Photos' : 'Web'} for ${g.query}, sir.`
+                    : `No ${g.source === 'personal' ? 'personal' : 'web'} pictures found for ${g.query}, sir.`,
+                )
+                return
+              }
+
+              if (galleryCmd.kind === 'gallery_filter' || galleryCmd.kind === 'gallery_subfilter') {
+                const filter = galleryCmd.kind === 'gallery_filter' ? galleryCmd.filter : 'all'
+                const sub = galleryCmd.kind === 'gallery_subfilter' ? galleryCmd.term : ''
+                g.activeFilter = sub || filter
+                let items = filterGalleryItems(g.allItems, filter, sub)
+                if (items.length === 0 && g.source === 'web' && (filter !== 'all' || sub)) {
+                  items = await searchWebGallery(g.query, { filter: sub || filter, limit: 12 })
+                }
+                replyGallery(
+                  buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items, source: g.source, activeFilter: g.activeFilter }),
+                  items.length ? `Filtered to ${g.activeFilter}, sir.` : `No ${g.activeFilter} pictures matched in ${g.query}, sir.`,
+                )
+                return
+              }
+
+              if (galleryCmd.kind === 'gallery_open_index') {
+                if (galleryCmd.index < g.allItems.length) {
+                  g.selectedIndex = galleryCmd.index
+                  const item = g.allItems[g.selectedIndex]
+                  replyGallery(
+                    buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items: g.allItems, source: g.source, activeFilter: g.activeFilter, selectedIndex: g.selectedIndex }),
+                    `Opening ${item.title}, sir.`,
+                  )
+                  return
+                }
+              }
+
+              if (galleryCmd.kind === 'gallery_control') {
+                if (galleryCmd.action === 'slideshow') {
+                  g.slideshow = true
+                  g.selectedIndex = g.selectedIndex ?? 0
+                  replyGallery(
+                    buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items: g.allItems, source: g.source, activeFilter: g.activeFilter, selectedIndex: g.selectedIndex, slideshow: true }),
+                    'Starting slideshow, sir.',
+                  )
+                  return
+                }
+                if (galleryCmd.action === 'stop') {
+                  g.slideshow = false
+                  g.selectedIndex = null
+                  replyGallery(
+                    buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items: g.allItems, source: g.source, activeFilter: g.activeFilter, selectedIndex: null, slideshow: false }),
+                    'Stopped, sir.',
+                  )
+                  return
+                }
+                if (galleryCmd.action === 'next' || galleryCmd.action === 'prev') {
+                  const len = g.allItems.length || 1
+                  const cur = g.selectedIndex ?? 0
+                  g.selectedIndex = galleryCmd.action === 'next' ? (cur + 1) % len : (cur - 1 + len) % len
+                  replyGallery(
+                    buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items: g.allItems, source: g.source, activeFilter: g.activeFilter, selectedIndex: g.selectedIndex, slideshow: g.slideshow }),
+                    `${galleryCmd.action === 'next' ? 'Next' : 'Previous'} picture, sir.`,
+                  )
+                  return
+                }
+                if (galleryCmd.action === 'more' && g.source === 'web') {
+                  const more = await searchWebGallery(g.query, { limit: 12 })
+                  g.allItems = more
+                  replyGallery(
+                    buildGalleryCard({ requestId: id ?? 'gal', query: g.query, items: more, source: g.source, activeFilter: g.activeFilter }),
+                    `Showing ${more.length} pictures for ${g.query}, sir.`,
+                  )
+                  return
+                }
+              }
+
+              if (galleryCmd.kind === 'gallery_action') {
+                const idx = g.selectedIndex ?? 0
+                const item = g.allItems[idx]
+                if (item) {
+                  sessionCtx.pendingGalleryConfirm = { action: galleryCmd.action, item }
+                  const msgText =
+                    galleryCmd.action === 'wallpaper'
+                      ? `Confirm setting "${item.title}" as your Mac wallpaper, sir?`
+                      : `Confirm saving "${item.title}" to Downloads, sir?`
+                  sendTurn({ type: 'text', delta: msgText })
+                  sendTurn({ type: 'done', text: msgText, costUsd: 0 })
+                  return
+                }
+              }
+            }
+          } catch (err) {
+            console.warn('[jarvis] gallery failed:', err?.message ?? err)
+          }
+        }
+
+        let deliveredText = resolvedText
+        try {
+          const card = await lookupCard(resolvedText, id ?? undefined)
+          if (card && answering === id) {
+            sessionCtx.activeEntity = { name: card.title, type: card.cardType }
+            send({ type: 'card', id, card })
+            const factLines = card.facts.map((f) => `${f.label}: ${f.value}`).join('; ')
+            const context = [
+              factLines ? `Verified facts for ${card.title}: ${factLines}.` : '',
+              card.summary ? `Summary: ${card.summary}` : '',
+            ]
+              .filter(Boolean)
+              .join(' ')
+            if (context) {
+              if (await isOllamaReady()) {
+                try {
+                  const ollamaCtrl = new AbortController()
+                  const reply = await streamOllamaGrounded(
+                    `Question: ${resolvedText}\nVerified facts: ${context}`,
+                    (delta) => {
+                      if (answering === id) sendTurn({ type: 'text', delta })
+                    },
+                    ollamaCtrl.signal,
+                  )
+                  if (reply && answering === id) {
+                    sessionCtx.turns.push({ role: 'jarvis', text: reply, ts: Date.now() })
+                    sendTurn({ type: 'done', text: reply, costUsd: 0 })
+                    return
+                  }
+                } catch {
+                  /* fall back below if Ollama fails */
+                }
+              }
+              const isOverviewAsk =
+                /^(?:who\s+is|who\s+was|what\s+is|what\s+are|tell\s+me\s+about|explain|define|describe|introduce)\b/i.test(
+                  resolvedText.trim(),
+                ) || resolvedText.trim().split(/\s+/).length <= 3
+              if (card.summary && isOverviewAsk && answering === id) {
+                const sentences = card.summary
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .split(/(?<=[.!?])\s+/)
+                  .filter(Boolean)
+                  .slice(0, 2)
+                const spoken = sentences.join(' ').trim()
+                if (spoken) {
+                  sessionCtx.turns.push({ role: 'jarvis', text: spoken, ts: Date.now() })
+                  sendTurn({ type: 'text', delta: spoken })
+                  sendTurn({ type: 'done', text: spoken, costUsd: 0 })
+                  return
+                }
+              }
+              deliveredText = `${resolvedText}\n\n[Ground your spoken answer strictly in these verified facts — 1 to 2 short sentences, no invented details: ${context}]`
+            }
+          }
+        } catch (err) {
+          console.warn('[jarvis] google_bridge lookup failed:', err?.message ?? err)
+        }
+        if (answering !== id) return
         if (deliver) {
           const resolve = deliver
           deliver = null
-          resolve(text)
+          resolve(deliveredText)
         } else {
-          inbox.push(text)
+          inbox.push(deliveredText)
         }
       })
     }

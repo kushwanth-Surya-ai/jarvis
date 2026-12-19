@@ -1,11 +1,12 @@
 import { useEffect, useRef } from 'react'
 import { Scene } from './scene/Scene'
 import { Hud } from './ui/Hud'
-import { Boot } from './ui/Boot'
 import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
 import { useStore } from './store'
 import { startVoice, type Voice, type VoiceMode } from './lib/voice'
+import { refineVoiceText } from './lib/voiceIntelligence'
+import { extractDataWidget, fromBridgeCard, type BridgeCard } from './lib/dataWidgets'
 import { createSpeaker, cycleVoice, currentVoiceName } from './lib/tts'
 import * as sfx from './lib/sfx'
 import * as music from './lib/music'
@@ -13,12 +14,13 @@ import * as hands from './lib/hands'
 import { listenForClap } from './lib/clap'
 import * as camera from './lib/camera'
 import * as kokoro from './lib/kokoro'
-import { TTS_ENGINE } from './config'
+import { TTS_ENGINE, env } from './config'
 import { forTool, attention } from './lib/fillers'
 import {
   ask,
   warm,
   interrupt,
+  sendPrefetch,
   watchServers,
   watchPanels,
   watchBlades,
@@ -31,7 +33,6 @@ import {
 } from './lib/brain'
 import { startAnalyser, micLevel } from './lib/audio'
 import { probeCapabilities } from './lib/capabilities'
-import { env } from './config'
 
 /**
  * The conversation.
@@ -53,7 +54,13 @@ const AWAIT_SPEECH_MS = 14000
 /** After an answer, how long the mic stays open for a follow-up before he
  *  drops back to standby. Long enough that you don't have to say the name
  *  again to continue a thought. */
-const FOLLOW_UP_MS = 11000
+const FOLLOW_UP_MS = 8000
+
+const THINKING_FILLERS = [
+  'One moment, sir.',
+  'Checking that now.',
+  'Just a second.',
+]
 
 /** crypto.randomUUID needs a secure context, which a LAN address over plain
  *  http is not. Not worth failing a whole turn over an id. */
@@ -83,8 +90,11 @@ export default function App() {
    */
   const turn = useRef(0)
   const booting = useRef(false)
+  const spaceHeld = useRef(false)
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const voicePoll = useRef<ReturnType<typeof setInterval> | null>(null)
+  const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const thinkingFillerIdx = useRef(0)
 
   // -- helpers --------------------------------------------------------------
 
@@ -104,6 +114,7 @@ export default function App() {
     turn.current++
     const s = store.getState()
     s.setCaption('')
+    s.setDraft('', false)
     s.setActiveTool(null)
     music.working(false)
     music.duck(false)
@@ -123,6 +134,25 @@ export default function App() {
 
   // -- one turn -------------------------------------------------------------
 
+  const preloadImage = (url?: string) =>
+    new Promise<void>((resolve) => {
+      if (!url) {
+        resolve()
+        return
+      }
+      const img = new Image()
+      const timer = setTimeout(resolve, 1800)
+      img.onload = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      img.onerror = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      img.src = url
+    })
+
   const respond = async (said: string): Promise<void> => {
     const mine = ++turn.current
     const stale = () => mine !== turn.current
@@ -133,11 +163,45 @@ export default function App() {
     // putting its own up. Anything the model marked sticky survives.
     s.clearPanels()
     s.clearBlades()
+    s.setDataWidget(null)
     s.setCaption('')
     s.pushTurn({ id: newId(), role: 'user', text: said })
     s.setPhase('thinking')
 
-    const spk = createSpeaker()
+    const t0 = performance.now()
+    let tCardReady = 0
+    let tFirstVoice = 0
+    let maxHoldTimer: ReturnType<typeof setTimeout> | null = null
+    let pendingRevealWidget: ReturnType<typeof fromBridgeCard> | null = null
+
+    const revealCardNow = (reason: string) => {
+      if (stale()) return
+      if (maxHoldTimer) {
+        clearTimeout(maxHoldTimer)
+        maxHoldTimer = null
+      }
+      const cur = pendingRevealWidget ?? store.getState().dataWidget
+      if (cur && cur.revealed === false) {
+        const revealed = { ...cur, revealed: true }
+        pendingRevealWidget = revealed
+        store.getState().setDataWidget(revealed)
+        const now = performance.now()
+        const delta = tFirstVoice ? Math.round(tFirstVoice - now) : 0
+        if (Math.abs(delta) > 300) {
+          console.warn(`[sync] card-voice delta=${delta}ms (${reason})`)
+        } else {
+          console.info(`[sync] card-voice delta=${delta}ms (${reason})`)
+        }
+      }
+    }
+
+    const spk = createSpeaker({
+      onFirstAudio: () => {
+        if (stale()) return
+        tFirstVoice = performance.now()
+        revealCardNow('voice-start')
+      },
+    })
     speaker.current = spk
     sfx.duck(true)
     music.duck(true)
@@ -146,12 +210,45 @@ export default function App() {
     let started = false
     let filled = false
 
+    const thinkingTimer = setTimeout(() => {
+      if (stale() || started || filled) return
+      if (store.getState().phase !== 'thinking') return
+      filled = true
+      const line = THINKING_FILLERS[thinkingFillerIdx.current % THINKING_FILLERS.length]
+      thinkingFillerIdx.current += 1
+      spk.say(line)
+    }, 2500)
+
     try {
+      const bladesBefore = store.getState().blades.length
       const { text } = await ask(said, history.current, {
+        onCard: (card: BridgeCard) => {
+          if (stale()) return
+          tCardReady = performance.now()
+          const dw = fromBridgeCard(card)
+          // Show skeleton/title immediately if voice hasn't started yet
+          if (!tFirstVoice) {
+            pendingRevealWidget = { ...dw, revealed: false }
+            store.getState().setDataWidget(pendingRevealWidget)
+          }
+          void preloadImage(dw.imageUrl).then(() => {
+            if (stale()) return
+            const withImg = { ...dw, revealed: Boolean(tFirstVoice) }
+            pendingRevealWidget = withImg
+            store.getState().setDataWidget(withImg)
+            if (tFirstVoice) {
+              const delta = Math.round(tFirstVoice - performance.now())
+              console.info(`[sync] card-after-voice delta=${delta}ms (tCard=${Math.round(tCardReady - t0)}ms)`)
+            } else if (!maxHoldTimer) {
+              maxHoldTimer = setTimeout(() => revealCardNow('max-hold-1200ms'), 1200)
+            }
+          })
+        },
         onText: (delta) => {
           if (stale()) return
           if (!started) {
             started = true
+            clearTimeout(thinkingTimer)
             store.getState().setPhase('speaking')
             // The answer arriving is what ends the tool phase — a timer would
             // clear the readout while a slow tool was still running.
@@ -168,7 +265,10 @@ export default function App() {
           // Setting it unconditionally pinned the machine in 'tooling' for the
           // rest of any answer that called a tool after it started talking,
           // which also broke the reactor's lip-sync for the remainder.
-          if (!started) store.getState().setPhase('tooling')
+          if (!started) {
+            clearTimeout(thinkingTimer)
+            store.getState().setPhase('tooling')
+          }
           store.getState().setActiveTool(name)
           sfx.play('tool')
           music.working(true)
@@ -183,6 +283,14 @@ export default function App() {
       })
 
       if (stale()) return
+
+      if (text && store.getState().blades.length === bladesBefore && !pendingRevealWidget) {
+        const dw = extractDataWidget(said, text)
+        if (dw) {
+          await preloadImage(dw.imageUrl)
+          if (!stale()) store.getState().setDataWidget({ ...dw, revealed: true })
+        }
+      }
 
       // The bridge keeps conversation state in its own session, so history is
       // only threaded through on the direct path.
@@ -205,6 +313,8 @@ export default function App() {
         .getState()
         .setError(err instanceof Error ? err.message : 'Something went wrong.')
     } finally {
+      clearTimeout(thinkingTimer)
+      if (maxHoldTimer) clearTimeout(maxHoldTimer)
       if (!stale()) {
         speaker.current = null
         sfx.duck(false)
@@ -225,6 +335,8 @@ export default function App() {
     switch (store.getState().phase) {
       case 'offline':
       case 'boot':
+      case 'thinking':
+      case 'tooling':
         return 'deaf'
       case 'dormant':
         return 'wake'
@@ -232,13 +344,27 @@ export default function App() {
       case 'listening':
         return 'command'
       default:
-        return 'guard' // thinking, tooling, speaking
+        return 'guard' // speaking
     }
   }
 
   const onWake = (trailing: string) => {
     const phase = store.getState().phase
-    if (phase === 'offline' || phase === 'boot') return
+    if (
+      phase === 'offline' ||
+      phase === 'boot' ||
+      phase === 'thinking' ||
+      phase === 'tooling'
+    ) {
+      return
+    }
+    if (phase === 'speaking') {
+      silence()
+      turn.current++
+      interrupt()
+      sfx.duck(false)
+      music.duck(false)
+    }
 
     store.getState().setError(null)
     sfx.play('wake')
@@ -246,8 +372,11 @@ export default function App() {
     // "Jarvis, what's happening in AI this week" in one breath. Waiting for a
     // greeting he didn't need is the most common way an assistant wastes time.
     if (trailing) {
-      void respond(trailing)
-      return
+      const refined = refineVoiceText(trailing)
+      if (refined) {
+        void respond(refined)
+        return
+      }
     }
 
     store.getState().setPhase('waking')
@@ -269,8 +398,11 @@ export default function App() {
    */
   const onSpeechStart = () => {
     clearIdle()
-    const phase = store.getState().phase
-    if (phase === 'offline' || phase === 'boot' || phase === 'dormant') return
+    const s = store.getState()
+    const phase = s.phase
+    s.setTranscribing(false)
+    if (phase === 'offline' || phase === 'boot') return
+    if (phase === 'dormant' && !spaceHeld.current) return
 
     const wasBusy =
       phase === 'thinking' || phase === 'tooling' || phase === 'speaking'
@@ -290,13 +422,16 @@ export default function App() {
   }
 
   const onUtterance = (text: string) => {
-    const phase = store.getState().phase
-    if (phase === 'offline' || phase === 'boot' || phase === 'dormant') return
+    const s = store.getState()
+    const phase = s.phase
+    s.setTranscribing(false)
+    if (phase === 'offline' || phase === 'boot') return
+    if (phase === 'dormant' && !spaceHeld.current) return
 
     // People keep using his name as a vocative once they're already talking to
     // him. Strip it rather than sending "jarvis" to the model as a question.
     if (BARE_NAME.test(text)) {
-      listen(AWAIT_SPEECH_MS)
+      onWake('')
       return
     }
     const said = text.replace(LEADING_NAME, '').trim()
@@ -305,15 +440,86 @@ export default function App() {
       return
     }
 
-    void respond(said)
+    const CLEAR_CHAT =
+      /^(?:clear(?:\s+(?:it|that|this|the\s+chat|chat|conversation|history|screen|transcript|everything|all))?(?:\s+off)?|wipe(?:\s+(?:it|the\s+chat|chat|screen|transcript))?)[.!?]*$/i
+    const CLEAR_DRAFT =
+      /^(?:delete(?:\s+(?:it|that|this|all))?|erase(?:\s+(?:it|that|this))?|scratch\s+that|never\s*mind|cancel(?:\s+(?:it|that))?)[.!?]*$/i
+
+    if (CLEAR_CHAT.test(said)) {
+      const s = store.getState()
+      s.setDraft('', false)
+      s.setCaption('')
+      s.setDataWidget(null)
+      s.clearScreen('transcript')
+      if (spaceHeld.current) {
+        clearIdle()
+        s.setPhase('listening')
+      } else {
+        goDormant()
+      }
+      return
+    }
+
+    if (CLEAR_DRAFT.test(said)) {
+      const s = store.getState()
+      s.setDraft('', false)
+      s.setCaption('')
+      if (spaceHeld.current) {
+        clearIdle()
+        s.setPhase('listening')
+      } else {
+        listen(AWAIT_SPEECH_MS)
+      }
+      return
+    }
+
+    const refined = refineVoiceText(said)
+    if (!refined) {
+      listen(AWAIT_SPEECH_MS)
+      return
+    }
+    void respond(refined)
+  }
+
+  const submitText = (raw: string) => {
+    const text = raw.trim()
+    if (!text) return
+    const p = store.getState().phase
+    if (p === 'offline' || p === 'boot') return
+    clearIdle()
+    store.getState().setError(null)
+    store.getState().setCaption('')
+    store.getState().setDraft('', false)
+    if (p === 'thinking' || p === 'tooling' || p === 'speaking') {
+      turn.current++
+      interrupt()
+      silence()
+      store.getState().setActiveTool(null)
+      music.working(false)
+      sfx.duck(false)
+      music.duck(false)
+    }
+    void respond(text)
   }
 
   const onPartial = (text: string) => {
-    store.getState().setCaption(text)
+    const st = store.getState()
+    const existing = st.awaitingApproval ? st.draftText.trim() : ''
+    const combined = existing ? `${existing} ${text}` : text
+    st.setCaption(combined)
+    if (spaceHeld.current && combined.trim().length >= 3) {
+      if (prefetchTimer.current) clearTimeout(prefetchTimer.current)
+      const q = combined.trim()
+      prefetchTimer.current = setTimeout(() => {
+        prefetchTimer.current = null
+        if (spaceHeld.current) sendPrefetch(q)
+      }, 150)
+    }
   }
 
-  const onVoiceError = (message: string) => {
-    store.getState().setError(message)
+  const onTranscribing = (busy: boolean) => {
+    store.getState().setTranscribing(busy)
+    if (busy) clearIdle()
   }
 
   // -- power on -------------------------------------------------------------
@@ -352,14 +558,8 @@ export default function App() {
     // Must happen inside the click handler — browsers won't start an
     // AudioContext or speech synthesis without a user gesture.
     await sfx.unlockAudio()
-    sfx.play('boot')
-    // The score. Must be started from inside this click handler for the same
-    // reason as the rest of the audio.
     music.enable()
-    music.playBoot()
     music.startAmbient()
-
-    s.setPhase('boot')
 
     watchServers((servers) => store.getState().setConnected(servers))
     watchPanels((panel) => store.getState().pushPanel(panel))
@@ -487,11 +687,6 @@ export default function App() {
       }, 200)
     }
 
-    // Long enough for the four-beat start-up sequence in Boot.tsx to play —
-    // status bar, rings, suit schematic, reactor power-up — before the live
-    // interface takes over. Kept a touch under the boot cue so the music is
-    // still rising as the reactor lands.
-    await new Promise((r) => setTimeout(r, 9200)) // boot sequence
     await warming
     store.getState().setConnected(connectedLabels())
 
@@ -522,8 +717,11 @@ export default function App() {
       onWake,
       onSpeechStart,
       onPartial,
+      onTranscribing,
       onUtterance,
-      onError: onVoiceError,
+      onError: (message: string) => {
+        store.getState().setError(message)
+      },
     })
 
     store.getState().setPhase('dormant')
@@ -581,6 +779,19 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
+
+      if (store.getState().awaitingApproval) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault()
+          submitText(store.getState().draftText)
+          return
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          goDormant()
+          return
+        }
+      }
 
       // V auditions the next British voice installed on this machine. Which
       // ones exist varies per Mac, so hearing them beats trusting a ranking.
@@ -661,8 +872,7 @@ export default function App() {
         return
       }
 
-      // Space starts a turn without the wake word. Worth using while filming so
-      // a missed wake word doesn't cost a take.
+      // Space starts a turn without the wake word.
       if (e.code !== 'Space' || e.repeat) return
       e.preventDefault()
 
@@ -682,12 +892,24 @@ export default function App() {
         onWake('')
       }
     }
+
     window.addEventListener('keydown', onKey)
+
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('autostart') === '1') {
+      void powerOn()
+      const unlockOnce = () => {
+        void sfx.unlockAudio()
+        window.removeEventListener('pointerdown', unlockOnce)
+      }
+      window.addEventListener('pointerdown', unlockOnce, { once: true })
+    }
 
     return () => {
       cancelAnimationFrame(raf)
       window.removeEventListener('keydown', onKey)
       clearIdle()
+      if (prefetchTimer.current) clearTimeout(prefetchTimer.current)
       if (voicePoll.current) clearInterval(voicePoll.current)
       voice.current?.stop()
       speaker.current?.cancel()
@@ -700,8 +922,7 @@ export default function App() {
   return (
     <>
       <Scene />
-      <Hud />
-      <Boot />
+      <Hud onSubmitText={submitText} />
       <Diagnostics />
       <Ignition onStart={() => void powerOn()} />
     </>
