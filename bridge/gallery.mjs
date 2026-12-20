@@ -253,25 +253,32 @@ export async function searchWebGallery(query, { filter = '', limit = 12 } = {}) 
     ? `${query} ${filter}`
     : query
 
-  const url = new URL('https://commons.wikimedia.org/w/api.php')
-  url.searchParams.set('action', 'query')
-  url.searchParams.set('generator', 'search')
-  url.searchParams.set('gsrnamespace', '6')
-  url.searchParams.set('gsrsearch', `${searchTerm} filetype:bitmap`)
-  url.searchParams.set('gsrlimit', String(Math.min(24, limit * 2)))
-  url.searchParams.set('prop', 'imageinfo')
-  url.searchParams.set('iiprop', 'url|extmetadata|mime|size')
-  url.searchParams.set('iiurlwidth', '800')
-  url.searchParams.set('format', 'json')
-  url.searchParams.set('origin', '*')
+  const fetchCommons = async (qStr) => {
+    const url = new URL('https://commons.wikimedia.org/w/api.php')
+    url.searchParams.set('action', 'query')
+    url.searchParams.set('generator', 'search')
+    url.searchParams.set('gsrnamespace', '6')
+    url.searchParams.set('gsrsearch', qStr)
+    url.searchParams.set('gsrlimit', String(Math.min(24, limit * 2)))
+    url.searchParams.set('prop', 'imageinfo')
+    url.searchParams.set('iiprop', 'url|extmetadata|mime|size')
+    url.searchParams.set('iiurlwidth', '800')
+    url.searchParams.set('format', 'json')
+    url.searchParams.set('origin', '*')
 
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'JarvisHUD/1.0 (https://localhost)' },
-    signal: AbortSignal.timeout(5000),
-  })
-  if (!res.ok) return []
-  const data = await res.json()
-  const pages = Object.values(data?.query?.pages ?? {})
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'JarvisHUD/1.0 (https://github.com/jarvis-local; jarvis@localhost)' },
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!res.ok) return []
+    const data = await res.json()
+    return Object.values(data?.query?.pages ?? {})
+  }
+
+  let pages = await fetchCommons(`${searchTerm} filetype:bitmap`)
+  if (pages.length === 0) {
+    pages = await fetchCommons(searchTerm)
+  }
 
   const queryTokens = query
     .toLowerCase()
@@ -318,6 +325,43 @@ export async function searchWebGallery(query, { filter = '', limit = 12 } = {}) 
       tags: detectTags(hay),
     })
     if (results.length >= limit) break
+  }
+
+  // Fallback to Wikipedia page media-list when Commons search is rate-limited or sparse
+  if (results.length < 4) {
+    try {
+      const slug = encodeURIComponent(query.trim().replace(/\s+/g, '_'))
+      const mRes = await fetch(`https://en.wikipedia.org/api/rest_v1/page/media-list/${slug}`, {
+        headers: { 'User-Agent': 'JarvisHUD/1.0 (https://github.com/jarvis-local; jarvis@localhost)' },
+        signal: AbortSignal.timeout(4000),
+      })
+      if (mRes.ok) {
+        const mData = await mRes.json()
+        for (const item of mData?.items ?? []) {
+          if (item.type !== 'image') continue
+          const src = item.srcset?.[item.srcset.length - 1]?.src || item.srcset?.[0]?.src
+          if (!src) continue
+          const imgUrl = src.startsWith('//') ? `https:${src}` : src
+          if (!/\.(jpe?g|png|webp)(?:\?|$)/i.test(imgUrl)) continue
+          if (seenUrls.has(imgUrl)) continue
+          seenUrls.add(imgUrl)
+          const title = String(item.title ?? '').replace(/^File:/i, '').replace(/\.[^.]+$/, '') || query
+          const caption = String(item.caption?.text ?? '').trim()
+          results.push({
+            id: `wiki-${results.length}`,
+            title: (caption || title).slice(0, 80),
+            url: imgUrl,
+            fullUrl: imgUrl,
+            source: 'Wikipedia · Media',
+            sourceUrl: `https://en.wikipedia.org/wiki/${slug}`,
+            tags: detectTags(`${title} ${caption} ${query}`),
+          })
+          if (results.length >= limit) break
+        }
+      }
+    } catch {
+      /* ignore fallback error */
+    }
   }
 
   return results

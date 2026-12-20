@@ -27,6 +27,7 @@ for line in sys.stdin:
         req_id = req.get("id")
         audio_path = req["path"]
         lang = req.get("language") or None
+        hotwords = req.get("hotwords") or None
 
         target_path = audio_path
         if not audio_path.lower().endswith(".wav"):
@@ -57,13 +58,23 @@ for line in sys.stdin:
         segments, _ = model.transcribe(
             target_path,
             language=lang,
-            beam_size=2,
-            vad_filter=True,
+            beam_size=1,
+            vad_filter=False,
             condition_on_previous_text=False,
             no_speech_threshold=0.75,
-            initial_prompt="Hey Jarvis. Elon Musk, SpaceX, Antigravity, ElevenLabs, IMDb, WhatsApp, Varanasi.",
+            initial_prompt="Hey Jarvis.",
+            hotwords=hotwords,
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
+        lowered = text.lower().strip(" .!?,")
+        if lowered in {
+            "thanks for watching",
+            "thank you for watching",
+            "welcome to our channel",
+            "welcome to the end of the video",
+            "please subscribe",
+        }:
+            text = ""
         sys.stdout.write(json.dumps({"id": req_id, "text": text}) + "\n")
     except Exception as exc:
         sys.stdout.write(json.dumps({"id": req_id, "text": "", "error": str(exc)}) + "\n")

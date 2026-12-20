@@ -49,9 +49,18 @@ test('parseMacAction detects find, open, reveal, delete, system, and Tanglish in
   assert.equal(openApp?.target, 'WhatsApp')
 
   const compoundApp = parseMacAction('Open WhatsApp and text hi to Akhil bro PG.')
-  assert.equal(compoundApp?.kind, 'open')
-  assert.equal(compoundApp?.target, 'WhatsApp')
-  assert.equal(compoundApp?.followAction, 'text hi to Akhil bro PG')
+  assert.equal(compoundApp?.kind, 'whatsapp_send')
+  assert.equal(compoundApp?.target, 'Akhil bro PG')
+  assert.equal(compoundApp?.message, 'hi')
+
+  const waSend = parseMacAction('Send hi to Feroz in WhatsApp.')
+  assert.equal(waSend?.kind, 'whatsapp_send')
+  assert.equal(waSend?.target, 'Feroz')
+  assert.equal(waSend?.message, 'hi')
+
+  const contact = parseMacAction('Show me Akhil bro PG Mobile number.')
+  assert.equal(contact?.kind, 'contact')
+  assert.equal(contact?.target, 'Akhil bro PG')
 
   assert.equal(parseMacAction('Who is Mahesh Babu?'), null)
   assert.equal(parseMacAction('Find out who founded Apple'), null)

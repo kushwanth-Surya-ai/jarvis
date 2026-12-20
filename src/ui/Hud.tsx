@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { useStore, accentFor, type Phase } from '../store'
+import { useStore, accentFor, getLiveLevel, type Phase } from '../store'
 import { Suggestions } from './Suggestions'
 import { BladeSweep, Blades } from './Blades'
 import { DataWidget } from './DataWidget'
@@ -158,12 +158,79 @@ export function Hud({
   const activeTool = useStore((s) => s.activeTool)
   const connected = useStore((s) => s.connected)
   const error = useStore((s) => s.error)
-  const level = useStore((s) => s.level)
   const voice = useStore((s) => s.voice)
+  const meterFillRef = useRef<HTMLDivElement | null>(null)
+  const meterPctRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (phase === 'offline') return
+    let raf = 0
+    const syncMeter = () => {
+      const lvl = getLiveLevel()
+      if (meterFillRef.current) {
+        meterFillRef.current.style.transform = `scaleY(${lvl})`
+      }
+      if (meterPctRef.current) {
+        meterPctRef.current.textContent = `${(lvl * 100).toFixed(0).padStart(3, '0')}%`
+      }
+      raf = requestAnimationFrame(syncMeter)
+    }
+    syncMeter()
+    return () => cancelAnimationFrame(raf)
+  }, [phase])
   const bootNote = useStore((s) => s.bootNote)
   const gestures = useStore((s) => s.gestures)
   const looking = useStore((s) => s.looking)
   const ui = useStore((s) => s.ui)
+  const wispr = useStore((s) => s.wispr)
+  const setWispr = useStore((s) => s.setWispr)
+
+  const [cmdText, setCmdText] = useState('')
+  const cmdInputRef = useRef<HTMLInputElement | null>(null)
+  const pasteTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevLen = useRef(0)
+
+  const commitInput = (raw: string) => {
+    const clean = raw.trim()
+    if (!clean) return
+    if (pasteTimer.current) {
+      clearTimeout(pasteTimer.current)
+      pasteTimer.current = null
+    }
+    prevLen.current = 0
+    setCmdText('')
+    onSubmitText?.(clean)
+  }
+
+  useEffect(() => {
+    if (wispr.enabled && wispr.running && (phase === 'waking' || phase === 'listening')) {
+      cmdInputRef.current?.focus({ preventScroll: true })
+    } else if (phase === 'dormant' || phase === 'thinking' || phase === 'tooling') {
+      if (document.activeElement === cmdInputRef.current) {
+        cmdInputRef.current?.blur()
+      }
+    }
+  }, [phase, wispr.enabled, wispr.running])
+
+  useEffect(() => {
+    const onKeyFocus = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      // Pressing Control (Wispr Flow hotkey) or '/' focuses the Wispr bar immediately.
+      if (
+        (e.key === 'Control' && wispr.enabled && wispr.running) ||
+        (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey)
+      ) {
+        if (e.key === '/') e.preventDefault()
+        cmdInputRef.current?.focus({ preventScroll: true })
+      }
+    }
+    window.addEventListener('keydown', onKeyFocus)
+    return () => {
+      window.removeEventListener('keydown', onKeyFocus)
+      if (pasteTimer.current) clearTimeout(pasteTimer.current)
+    }
+  }, [wispr.enabled, wispr.running])
 
   // accentFor folds JARVIS's overrides in over the phase colour, so one
   // variable on the root carries a theme change into every .hud-* rule without
@@ -234,9 +301,9 @@ export function Hud({
       <aside className="rail rail-right">
         <div className="rail-title">SIGNAL</div>
         <div className="meter">
-          <div className="meter-fill" style={{ transform: `scaleY(${level})` }} />
+          <div ref={meterFillRef} className="meter-fill" style={{ transform: 'scaleY(0)' }} />
         </div>
-        <div className="rail-item mono">{(level * 100).toFixed(0).padStart(3, '0')}%</div>
+        <div ref={meterPctRef} className="rail-item mono">000%</div>
       </aside>
 
       <AnimatePresence>
@@ -315,6 +382,75 @@ export function Hud({
       {ui.chrome.suggestions && <Suggestions />}
 
       {error && <div className="error">{error}</div>}
+
+      {phase !== 'offline' && phase !== 'boot' && (
+        <div className="wispr-wrap">
+          <form
+            className="wispr-bar"
+            onSubmit={(e) => {
+              e.preventDefault()
+              commitInput(cmdText)
+            }}
+          >
+            <button
+              type="button"
+              className={`wispr-pill ${wispr.active ? 'is-live' : ''}`}
+              title="Switch between Wispr Flow only and built-in voice"
+              onClick={() =>
+                setWispr({
+                  enabled: !wispr.enabled,
+                  mode: !wispr.enabled && wispr.running ? 'wispr-only' : 'builtin',
+                })
+              }
+            >
+              {wispr.enabled && wispr.running
+                ? wispr.active
+                  ? 'WISPR LIVE'
+                  : 'WISPR HANDS-FREE'
+                : 'BUILT-IN STT'}
+            </button>
+            <input
+              ref={cmdInputRef}
+              type="text"
+              className="wispr-input"
+              value={cmdText}
+              placeholder={
+                wispr.enabled && wispr.running
+                  ? 'Say "Hey Jarvis" to activate Wispr Flow hands-free (or hold Control / Fn)…'
+                  : 'Type a command or press / …'
+              }
+              onPaste={() => {
+                if (pasteTimer.current) clearTimeout(pasteTimer.current)
+                pasteTimer.current = setTimeout(() => {
+                  const val = cmdInputRef.current?.value ?? ''
+                  if (val.trim()) commitInput(val)
+                }, 350)
+              }}
+              onChange={(e) => {
+                const next = e.target.value
+                const delta = next.length - prevLen.current
+                prevLen.current = next.length
+                setCmdText(next)
+                // Wispr Flow pastes/injects chunks (>=2 chars in one event).
+                if (delta >= 2 && next.trim()) {
+                  if (pasteTimer.current) clearTimeout(pasteTimer.current)
+                  pasteTimer.current = setTimeout(() => {
+                    const val = cmdInputRef.current?.value ?? ''
+                    if (val.trim()) commitInput(val)
+                  }, 420)
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setCmdText('')
+                  prevLen.current = 0
+                  cmdInputRef.current?.blur()
+                }
+              }}
+            />
+          </form>
+        </div>
+      )}
 
       <footer className="hud-bottom">
         <span className="hint">

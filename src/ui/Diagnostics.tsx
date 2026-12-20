@@ -20,6 +20,7 @@ import { useStore } from '../store'
 
 type VoiceDiag = {
   running: boolean
+  mic: string
   sessions: number
   heard: string
   heardAt: number
@@ -105,6 +106,7 @@ export function Diagnostics() {
 
       <div className="diag-sec">LISTENING</div>
       <Row k="recogniser" v={v.running ? 'running' : 'STOPPED'} bad={!v.running} />
+      <Row k="mic" v={v.mic || '—'} />
       <Row k="sessions" v={String(v.sessions ?? 0)} />
       <Row
         k="silent for"

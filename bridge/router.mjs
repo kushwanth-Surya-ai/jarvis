@@ -16,7 +16,7 @@ export function routeTier0(rawQuery, sessionCtx = { turns: [], activeEntity: nul
   }
 
   // Current time
-  if (/^(?:what\s+time\s+is\s+it|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|tell\s+me\s+the\s+time|time\s+now)$/i.test(q)) {
+  if (/^(?:what\s+time\s+is\s+it(?:\s+(?:right\s+)?now)?|what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:right\s+)?now)?|tell\s+me\s+the\s+time|current\s+time|time\s+now)$/i.test(q)) {
     const now = new Date()
     const timeStr = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
     return { tier: 0, answer: `It is ${timeStr}, sir.` }

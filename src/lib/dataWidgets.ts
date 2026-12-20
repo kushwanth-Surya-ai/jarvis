@@ -26,15 +26,44 @@ export type GalleryState = {
   items: GalleryItem[]
 }
 
+export type ContactCardData = {
+  id: string
+  fullName: string
+  nickname?: string
+  relationship?: string
+  organization?: string
+  jobTitle?: string
+  photoUrl?: string
+  primaryPhone?: string
+  phones: Array<{ label: string; value: string; masked: string }>
+  emails: Array<{ label: string; value: string }>
+  birthday?: string
+  birthdayDaysUntil?: number
+  addresses: Array<{ label: string; formatted: string; mapsUrl: string }>
+  note?: string
+  hasNote?: boolean
+  maskNumbers?: boolean
+  actions: {
+    callUrl?: string
+    facetimeUrl?: string
+    messageUrl?: string
+    whatsappUrl?: string
+    emailUrl?: string
+    contactsUrl?: string
+  }
+}
+
 export type BridgeCard = {
   requestId: string
   cardType: 'entity_fact' | 'person' | 'company' | 'place' | 'concept' | 'none'
-  visualType: 'entity' | 'diagram' | 'gallery' | 'none'
+  visualType: 'entity' | 'diagram' | 'gallery' | 'contact' | 'contact_list' | 'none'
   title: string
   subtitle?: string
   image?: { url: string; alt: string; credit?: string; entityId?: string; score: number } | null
   diagramSteps?: string[]
   gallery?: GalleryState
+  contact?: ContactCardData
+  contactsList?: ContactCardData[]
   facts: Array<{ label: string; value: string }>
   highlight?: { label: string; value: string }
   summary?: string
@@ -47,7 +76,7 @@ export type BridgeCard = {
 export type DataWidgetData = {
   id: string
   requestId?: string
-  visualType: 'entity' | 'diagram' | 'clock' | 'stat' | 'gallery' | 'none'
+  visualType: 'entity' | 'diagram' | 'clock' | 'stat' | 'gallery' | 'contact' | 'contact_list' | 'none'
   revealed?: boolean
   subject: string
   subtitle?: string
@@ -56,6 +85,8 @@ export type DataWidgetData = {
   monogram: string
   diagramSteps?: string[]
   gallery?: GalleryState
+  contact?: ContactCardData
+  contactsList?: ContactCardData[]
   highlight?: { label: string; value: string }
   metrics: DataMetric[]
   summary?: string
@@ -78,19 +109,25 @@ export function fromBridgeCard(card: BridgeCard): DataWidgetData {
     id: `card-${card.requestId}`,
     requestId: card.requestId,
     visualType:
-      card.visualType === 'gallery' && card.gallery
-        ? 'gallery'
-        : imageUrl
-          ? 'entity'
-          : card.visualType === 'diagram'
-            ? 'diagram'
-            : 'none',
+      card.visualType === 'contact' && card.contact
+        ? 'contact'
+        : card.visualType === 'contact_list' && card.contactsList
+          ? 'contact_list'
+          : card.visualType === 'gallery' && card.gallery
+            ? 'gallery'
+            : imageUrl
+              ? 'entity'
+              : card.visualType === 'diagram'
+                ? 'diagram'
+                : 'none',
     revealed: false,
     subject: card.title,
     subtitle: card.subtitle,
     imageUrl,
     monogram: card.title.slice(0, 2).toUpperCase(),
     diagramSteps: card.diagramSteps,
+    contact: card.contact,
+    contactsList: card.contactsList,
     gallery: card.gallery
       ? {
           ...card.gallery,
@@ -632,19 +669,27 @@ export function extractDataWidget(
 
   // Time / Date -> dedicated compact Clock card
   const timeMatch = assistantText.match(/\bIt is (\d{1,2}:\d{2}\s*(?:AM|PM))\b/i)
-  if (timeMatch) {
-    const today = new Date().toLocaleDateString('en-US', {
+  const askedTime =
+    /\b(?:what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+)?time|what\s+time\s+is\s+it|time\s+now|tell\s+me\s+the\s+time)\b/i.test(
+      userPrompt,
+    )
+  if (timeMatch || askedTime) {
+    const now = new Date()
+    const today = now.toLocaleDateString('en-US', {
       weekday: 'short',
       month: 'short',
       day: 'numeric',
     })
+    const numericTime = timeMatch
+      ? timeMatch[1].toUpperCase()
+      : now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).toUpperCase()
     return {
       id: `dw-${Date.now()}`,
       visualType: 'clock',
       subject: 'Local Time',
       subtitle: today,
       monogram: 'TM',
-      metrics: [{ label: today, value: timeMatch[1].toUpperCase() }],
+      metrics: [{ label: today, value: numericTime }],
     }
   }
 

@@ -52,6 +52,7 @@ export function createAntigravitySession({
   }
 
   let turnDoneResolve = null
+  let resetTurnTimer = null
   const waitForTurnResult = () =>
     new Promise((resolve) => {
       turnDoneResolve = resolve
@@ -86,8 +87,34 @@ export function createAntigravitySession({
     })
 
     let stderrBuf = ''
+    let authErrorHandled = false
     proc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString()
+      const text = chunk.toString()
+      stderrBuf += text
+      if (
+        !authErrorHandled &&
+        (stderrBuf.includes('Authentication required.') ||
+          stderrBuf.includes('You are not logged into Antigravity'))
+      ) {
+        authErrorHandled = true
+        if (turnDoneResolve) {
+          pushEvent({
+            type: 'result',
+            subtype: 'error_during_execution',
+            errors: [
+              'Antigravity CLI is not logged in. Run `agy login` in your terminal, or log in with `claude /login` and restart without `--antigravity`.',
+            ],
+          })
+          turnDoneResolve()
+          turnDoneResolve = null
+        }
+        if (child === proc) child = null
+        try {
+          proc.kill('SIGTERM')
+        } catch {
+          /* ignore */
+        }
+      }
     })
 
     const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
@@ -104,10 +131,12 @@ export function createAntigravitySession({
 
       if (ev.event === 'init') {
         if (ev.conversation_id) conversationId = ev.conversation_id
+        resetTurnTimer?.()
         return
       }
 
       if (ev.event === 'step_update' && ev.step_update) {
+        resetTurnTimer?.()
         if (warmingUp) return
         const su = ev.step_update
         if (
@@ -237,27 +266,34 @@ export function createAntigravitySession({
             '\n',
         )
         let timedOut = false
-        const timer = setTimeout(() => {
-          timedOut = true
-          if (turnDoneResolve) {
-            pushEvent({
-              type: 'result',
-              subtype: 'error_during_execution',
-              errors: ['Antigravity response timed out after 35s'],
-            })
-            const old = child
-            child = null
-            try {
-              old?.kill('SIGTERM')
-            } catch {
-              /* ignore */
+        let timer = null
+        const armTimer = () => {
+          if (timer) clearTimeout(timer)
+          timer = setTimeout(() => {
+            timedOut = true
+            if (turnDoneResolve) {
+              pushEvent({
+                type: 'result',
+                subtype: 'error_during_execution',
+                errors: ['Antigravity response timed out after 120s of inactivity'],
+              })
+              const old = child
+              child = null
+              try {
+                old?.kill('SIGTERM')
+              } catch {
+                /* ignore */
+              }
+              turnDoneResolve()
+              turnDoneResolve = null
             }
-            turnDoneResolve()
-            turnDoneResolve = null
-          }
-        }, 35_000)
+          }, 120_000)
+        }
+        resetTurnTimer = armTimer
+        armTimer()
         await turnDone
-        clearTimeout(timer)
+        resetTurnTimer = null
+        if (timer) clearTimeout(timer)
         if (timedOut) firstTurn = true
       }
     } finally {

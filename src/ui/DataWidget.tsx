@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { useStore } from '../store'
+import { BRIDGE_HTTP_URL } from '../config'
 import * as sfx from '../lib/sfx'
 
 /**
@@ -18,6 +19,31 @@ export function DataWidget({
   const [imgStage, setImgStage] = useState<'topic' | 'logo' | 'none'>('none')
   const [galleryIdx, setGalleryIdx] = useState<number | null>(null)
   const [slideshowOn, setSlideshowOn] = useState(false)
+  const [maskNumbers, setMaskNumbers] = useState(false)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
+
+  const runContactBridgeAction = async (payload: Record<string, unknown>) => {
+    try {
+      await fetch(`${BRIDGE_HTTP_URL}/contacts/action`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    } catch {
+      // ignore offline
+    }
+  }
+
+  const copyContactField = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard?.writeText(value)
+    } catch {
+      // fallback to bridge pbcopy
+    }
+    void runContactBridgeAction({ action: 'copy', text: value })
+    setCopiedKey(key)
+    setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800)
+  }
 
   useEffect(() => {
     if (!widget) return
@@ -206,7 +232,7 @@ export function DataWidget({
                       <button
                         key={f}
                         type="button"
-                        onClick={() => onFollowUp?.(f === 'all' ? 'Clear filters' : `Filter ${f}`)}
+                        onClick={() => onSelectChip?.(f === 'all' ? 'Clear filters' : `Filter ${f}`)}
                         style={{
                           padding: '4px 10px',
                           fontSize: '11px',
@@ -230,7 +256,7 @@ export function DataWidget({
                       <button
                         key={src}
                         type="button"
-                        onClick={() => onFollowUp?.(src === 'personal' ? 'Only my photos' : 'Show from web')}
+                        onClick={() => onSelectChip?.(src === 'personal' ? 'Only my photos' : 'Show from web')}
                         style={{
                           padding: '4px 10px',
                           fontSize: '10px',
@@ -326,14 +352,14 @@ export function DataWidget({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onFollowUp?.('Set this as wallpaper')}
+                        onClick={() => onSelectChip?.('Set this as wallpaper')}
                         style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '4px', cursor: 'pointer', border: '1px solid rgba(34, 211, 238, 0.3)', background: 'rgba(34, 211, 238, 0.08)', color: '#a5f3fc' }}
                       >
                         Wallpaper
                       </button>
                       <button
                         type="button"
-                        onClick={() => onFollowUp?.('Download this')}
+                        onClick={() => onSelectChip?.('Download this')}
                         style={{ padding: '4px 10px', fontSize: '11px', borderRadius: '4px', cursor: 'pointer', border: '1px solid rgba(34, 211, 238, 0.3)', background: 'rgba(34, 211, 238, 0.08)', color: '#a5f3fc' }}
                       >
                         Download
@@ -411,6 +437,380 @@ export function DataWidget({
                   {widget.summary}
                 </div>
               )}
+            </div>
+          ) : widget.visualType === 'contact' && widget.contact ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '14px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                  {widget.contact.photoUrl ? (
+                    <img
+                      src={widget.contact.photoUrl}
+                      alt={widget.contact.fullName}
+                      style={{
+                        width: 60,
+                        height: 60,
+                        borderRadius: '50%',
+                        objectFit: 'cover',
+                        border: '1px solid rgba(34, 211, 238, 0.55)',
+                      }}
+                    />
+                  ) : (
+                    <div
+                      style={{
+                        width: 60,
+                        height: 60,
+                        borderRadius: '50%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        background: 'rgba(34, 211, 238, 0.14)',
+                        border: '1px solid rgba(34, 211, 238, 0.45)',
+                        color: '#67e8f9',
+                        fontSize: '20px',
+                        fontWeight: 700,
+                      }}
+                    >
+                      {widget.contact.fullName
+                        .split(/\s+/)
+                        .slice(0, 2)
+                        .map((p) => p[0] ?? '')
+                        .join('')
+                        .toUpperCase()}
+                    </div>
+                  )}
+                  <div>
+                    <div style={{ fontSize: '22px', fontWeight: 700, color: '#ecfeff', lineHeight: 1.2 }}>
+                      {widget.contact.fullName}
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '4px', flexWrap: 'wrap' }}>
+                      {widget.contact.relationship && (
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            background: 'rgba(34, 211, 238, 0.16)',
+                            border: '1px solid rgba(34, 211, 238, 0.35)',
+                            color: '#67e8f9',
+                            textTransform: 'capitalize',
+                          }}
+                        >
+                          {widget.contact.relationship}
+                        </span>
+                      )}
+                      {widget.contact.organization && (
+                        <span style={{ fontSize: '12px', color: 'rgba(165, 243, 252, 0.78)' }}>
+                          {widget.contact.organization}
+                          {widget.contact.jobTitle ? ` · ${widget.contact.jobTitle}` : ''}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMaskNumbers((v) => !v)}
+                  style={{
+                    padding: '4px 10px',
+                    fontSize: '11px',
+                    borderRadius: '999px',
+                    cursor: 'pointer',
+                    background: maskNumbers ? 'rgba(251, 191, 36, 0.18)' : 'rgba(8, 28, 48, 0.7)',
+                    border: `1px solid ${maskNumbers ? 'rgba(251, 191, 36, 0.6)' : 'rgba(34, 211, 238, 0.28)'}`,
+                    color: maskNumbers ? '#fde68a' : 'rgba(207, 250, 254, 0.85)',
+                  }}
+                >
+                  {maskNumbers ? 'Unmask Numbers' : 'Screen-Share Mask'}
+                </button>
+              </div>
+
+              {revealed && widget.contact.phones.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {widget.contact.phones.map((p, idx) => (
+                    <div
+                      key={`${p.label}-${idx}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        padding: idx === 0 ? '10px 14px' : '7px 12px',
+                        background: idx === 0 ? 'rgba(34, 211, 238, 0.1)' : 'rgba(8, 28, 48, 0.55)',
+                        border: `1px solid ${idx === 0 ? 'rgba(34, 211, 238, 0.4)' : 'rgba(34, 211, 238, 0.18)'}`,
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.1em', color: 'rgba(165, 243, 252, 0.7)' }}>
+                          {p.label}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: idx === 0 ? '22px' : '15px',
+                            fontWeight: idx === 0 ? 700 : 500,
+                            color: '#ecfeff',
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {maskNumbers ? p.masked : p.value}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void copyContactField(`phone-${idx}`, p.value)}
+                        style={{
+                          padding: '5px 12px',
+                          fontSize: '11px',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                          background: 'rgba(34, 211, 238, 0.16)',
+                          border: '1px solid rgba(34, 211, 238, 0.45)',
+                          color: '#cffafe',
+                        }}
+                      >
+                        {copiedKey === `phone-${idx}` ? 'Copied!' : 'Copy'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {revealed && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px', fontSize: '12px' }}>
+                  {widget.contact.emails.map((em, idx) => (
+                    <div
+                      key={`em-${idx}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '8px 10px',
+                        background: 'rgba(8, 28, 48, 0.5)',
+                        border: '1px solid rgba(34, 211, 238, 0.18)',
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div style={{ overflow: 'hidden' }}>
+                        <div style={{ fontSize: '10px', textTransform: 'uppercase', color: 'rgba(165, 243, 252, 0.68)' }}>{em.label} email</div>
+                        <div style={{ color: '#ecfeff', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>{em.value}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void copyContactField(`email-${idx}`, em.value)}
+                        style={{
+                          padding: '3px 8px',
+                          fontSize: '10px',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                          background: 'rgba(34, 211, 238, 0.12)',
+                          border: '1px solid rgba(34, 211, 238, 0.3)',
+                          color: '#cffafe',
+                        }}
+                      >
+                        {copiedKey === `email-${idx}` ? 'Copied!' : 'Copy'}
+                      </button>
+                    </div>
+                  ))}
+
+                  {widget.contact.birthday && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        background: 'rgba(8, 28, 48, 0.5)',
+                        border: '1px solid rgba(34, 211, 238, 0.18)',
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div style={{ fontSize: '10px', textTransform: 'uppercase', color: 'rgba(165, 243, 252, 0.68)' }}>Birthday</div>
+                      <div style={{ color: '#ecfeff' }}>
+                        {widget.contact.birthday}
+                        {typeof widget.contact.birthdayDaysUntil === 'number'
+                          ? widget.contact.birthdayDaysUntil === 0
+                            ? ' · Today!'
+                            : ` · in ${widget.contact.birthdayDaysUntil} days`
+                          : ''}
+                      </div>
+                    </div>
+                  )}
+
+                  {widget.contact.addresses.map((addr, idx) => (
+                    <div
+                      key={`addr-${idx}`}
+                      style={{
+                        padding: '8px 10px',
+                        background: 'rgba(8, 28, 48, 0.5)',
+                        border: '1px solid rgba(34, 211, 238, 0.18)',
+                        borderRadius: '6px',
+                      }}
+                    >
+                      <div style={{ fontSize: '10px', textTransform: 'uppercase', color: 'rgba(165, 243, 252, 0.68)' }}>{addr.label} address</div>
+                      <a
+                        href={addr.mapsUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ color: '#67e8f9', textDecoration: 'underline' }}
+                      >
+                        {addr.formatted}
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {revealed && widget.contact.note && (
+                <div
+                  style={{
+                    padding: '8px 12px',
+                    background: 'rgba(8, 28, 48, 0.55)',
+                    border: '1px solid rgba(34, 211, 238, 0.22)',
+                    borderRadius: '6px',
+                    fontSize: '12px',
+                    color: 'rgba(207, 250, 254, 0.88)',
+                  }}
+                >
+                  <span style={{ fontSize: '10px', textTransform: 'uppercase', color: 'rgba(165, 243, 252, 0.68)', marginRight: 8 }}>Notes:</span>
+                  {widget.contact.note}
+                </div>
+              )}
+
+              {revealed && (
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', paddingTop: '4px' }}>
+                  {widget.contact.actions.callUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectChip?.(`Call ${widget.contact!.fullName}`)}
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: 'rgba(34, 211, 238, 0.16)',
+                        border: '1px solid rgba(34, 211, 238, 0.45)',
+                        color: '#ecfeff',
+                      }}
+                    >
+                      Call
+                    </button>
+                  )}
+                  {widget.contact.actions.facetimeUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectChip?.(`FaceTime ${widget.contact!.fullName}`)}
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: 'rgba(8, 28, 48, 0.7)',
+                        border: '1px solid rgba(34, 211, 238, 0.35)',
+                        color: '#cffafe',
+                      }}
+                    >
+                      FaceTime
+                    </button>
+                  )}
+                  {widget.contact.actions.messageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectChip?.(`Message ${widget.contact!.fullName}`)}
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: 'rgba(8, 28, 48, 0.7)',
+                        border: '1px solid rgba(34, 211, 238, 0.35)',
+                        color: '#cffafe',
+                      }}
+                    >
+                      Message
+                    </button>
+                  )}
+                  {widget.contact.actions.whatsappUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectChip?.(`WhatsApp ${widget.contact!.fullName}`)}
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: 'rgba(16, 185, 129, 0.18)',
+                        border: '1px solid rgba(52, 211, 153, 0.45)',
+                        color: '#d1fae5',
+                      }}
+                    >
+                      WhatsApp
+                    </button>
+                  )}
+                  {widget.contact.actions.emailUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectChip?.(`Email ${widget.contact!.fullName}`)}
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        background: 'rgba(8, 28, 48, 0.7)',
+                        border: '1px solid rgba(34, 211, 238, 0.35)',
+                        color: '#cffafe',
+                      }}
+                    >
+                      Email
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void runContactBridgeAction({ action: 'openContacts', query: widget.contact!.fullName })}
+                    style={{
+                      padding: '6px 12px',
+                      fontSize: '12px',
+                      borderRadius: '6px',
+                      cursor: 'pointer',
+                      background: 'rgba(8, 28, 48, 0.7)',
+                      border: '1px solid rgba(34, 211, 238, 0.28)',
+                      color: 'rgba(207, 250, 254, 0.85)',
+                    }}
+                  >
+                    Open in Contacts
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : widget.visualType === 'contact_list' && widget.contactsList ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ fontSize: '15px', fontWeight: 600, color: '#ecfeff' }}>{widget.subject}</div>
+              {widget.contactsList.map((c, idx) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => onSelectChip?.(`select contact ${idx + 1}`)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                    padding: '10px 14px',
+                    background: 'rgba(8, 28, 48, 0.65)',
+                    border: '1px solid rgba(34, 211, 238, 0.35)',
+                    borderRadius: '6px',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '14px', fontWeight: 600, color: '#ecfeff' }}>
+                      {idx + 1}. {c.fullName}
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'rgba(165, 243, 252, 0.72)' }}>
+                      {[c.relationship, c.organization, c.emails[0]?.value].filter(Boolean).join(' · ') || 'macOS Contacts'}
+                    </div>
+                  </div>
+                  <span style={{ fontSize: '12px', color: '#67e8f9' }}>Select →</span>
+                </button>
+              ))}
             </div>
           ) : widget.visualType === 'clock' || widget.visualType === 'stat' ? (
             <div style={{ textAlign: 'center', padding: '8px 0 4px' }}>

@@ -1,5 +1,5 @@
 import { BRIDGE_HTTP_URL } from '../config'
-import { getMic } from './audio'
+import { activeMicLabel, getMic } from './audio'
 import { speakingNow, speakingSince } from './tts'
 import { startVad, type Vad } from './vad'
 import { caps } from './capabilities'
@@ -48,6 +48,8 @@ export type VoiceHandlers = {
   onPartial: (text: string) => void
   /** Called while bridge STT is actively transcribing a flushed segment. */
   onTranscribing?: (busy: boolean) => void
+  /** Optional hook when VAD finishes a spoken segment; return true to skip /stt. */
+  onEndCapture?: () => boolean | void
   /** A complete, endpointed utterance. */
   onUtterance: (text: string) => void
   /** The recogniser is unusable. Distinct from the user saying nothing. */
@@ -84,11 +86,11 @@ const WAKE_DEBOUNCE = 1500
  * used to be silently discarded, so the wake word "just didn't work" with no
  * indication why. Better a rare false wake than a name that does not answer.
  */
-const WAKE =
-  /\b(?:hey|hi|ok|okay|yo)?\s*(?:jarvis|jarvys|jervis|jarvis's|travis|jarviss|java's|jarv)\b(?!'s)/i
+export const WAKE =
+  /\b(?:hey|hi|ok|okay|yo)?\s*(?:jarvis|jarvys|jervis|travis|jarviss|java's|jarv)\b(?!'s)/i
 
 /** Everything after the wake phrase, which is usually the actual command. */
-function afterWake(text: string): string {
+export function afterWake(text: string): string {
   const m = WAKE.exec(text)
   if (!m) return ''
   return text
@@ -216,7 +218,7 @@ const PHONETIC_FIXES: Array<[RegExp, string]> = [
  * fix common tech phonetic artifacts, strip vocal disfluencies, collapse
  * immediate word stutters, fix casing, and ensure end punctuation.
  */
-function formatUtterance(raw: string): string {
+export function formatUtterance(raw: string): string {
   let s = raw.trim()
   if (SELF_CORRECTION.test(s)) {
     const corrected = s.replace(SELF_CORRECTION, '').trim()
@@ -225,6 +227,10 @@ function formatUtterance(raw: string): string {
   for (const [pattern, replacement] of PHONETIC_FIXES) {
     s = s.replace(pattern, replacement)
   }
+  // Collapse spelled-out names like "J A I" or "J. A. I." into "JAI"
+  s = s.replace(/\b([A-Za-z])(?:[\s.-]+([A-Za-z])){2,7}\b/g, (m) =>
+    m.replace(/[\s.-]+/g, '').toUpperCase(),
+  )
   s = s
     .replace(FILLERS, ' ')
     .replace(/\b(\w+)\s+\1\b/gi, '$1')
@@ -240,7 +246,7 @@ function formatUtterance(raw: string): string {
   return s
 }
 
-function makeAssembler(h: {
+export function makeAssembler(h: {
   emit: (text: string) => void
   partial: (text: string) => void
 }): Assembler {
@@ -369,7 +375,7 @@ const STOP = new Set(
  * mangles its own playback badly enough that a substring match rarely holds,
  * but the *words* survive.
  */
-function isEcho(heard: string, spoken: string): boolean {
+export function isEcho(heard: string, spoken: string): boolean {
   if (!spoken) return false
   if (OVERRIDE.test(heard)) return false
 
@@ -409,6 +415,8 @@ function isEcho(heard: string, spoken: string): boolean {
 export const diag = {
   /** Which input engine is running: 'elevenlabs' (VAD+Scribe) or 'browser'. */
   engine: 'browser',
+  /** Active microphone label reported by MediaStreamTrack. */
+  mic: '',
   /** Whether the microphone pipeline is live. */
   running: false,
   /** Speech segments captured since load. */
@@ -473,21 +481,33 @@ export async function startVoice(h: VoiceHandlers): Promise<Voice> {
     )
     return { stop: () => {}, live: () => false }
   }
-  const isElectron =
-    typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)
-  const hasBrowserStt =
-    typeof window !== 'undefined' &&
-    Boolean(
-      (window as any).SpeechRecognition ??
-        (window as any).webkitSpeechRecognition,
-    )
-  const useBridgeStt = caps().stt && (isElectron || !hasBrowserStt)
+  const useBridgeStt = caps().stt
   diag.engine = useBridgeStt ? 'elevenlabs' : 'browser'
-  return useBridgeStt ? startElevenVoice(h) : startBrowserVoice(h)
+  return useBridgeStt ? startBridgeVoice(h) : startBrowserVoice(h)
 }
 
-/** VAD + ElevenLabs Scribe. */
-async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
+export type BridgeVoiceDeps = {
+  startVadImpl?: typeof startVad
+  fetchImpl?: typeof fetch
+  bridgeUrl?: string
+  speakingNowImpl?: typeof speakingNow
+  speakingSinceImpl?: typeof speakingSince
+  sttLangImpl?: () => string
+}
+
+/** VAD + bridge STT (local faster-whisper or ElevenLabs Scribe). */
+export async function startBridgeVoice(
+  h: VoiceHandlers,
+  deps: BridgeVoiceDeps = {},
+): Promise<Voice> {
+  diag.engine = 'elevenlabs'
+  diag.mic = activeMicLabel()
+  const startVadFn = deps.startVadImpl ?? startVad
+  const fetchFn = deps.fetchImpl ?? fetch
+  const bridgeUrl = deps.bridgeUrl ?? BRIDGE_HTTP_URL
+  const getSpeakingNow = deps.speakingNowImpl ?? speakingNow
+  const getSpeakingSince = deps.speakingSinceImpl ?? speakingSince
+  const getSttLang = deps.sttLangImpl ?? (() => useStore.getState().sttLang)
   let lastWake = 0
   let vad: Vad | null = null
 
@@ -581,15 +601,22 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
   const transcribe = async (blob: Blob) => {
     const mode = h.mode()
     if (mode === 'deaf') return
-    if (mode === 'wake' && !flushAfterDrain) return
+    if (blob.size < 300) {
+      drop('segment too short')
+      return
+    }
+    if (blob.size > 500_000) {
+      drop('recording too large (tab throttled)')
+      return
+    }
     h.onTranscribing?.(true)
     const t0 = performance.now()
     try {
-      const res = await fetch(`${BRIDGE_HTTP_URL}/stt`, {
+      const res = await fetchFn(`${bridgeUrl}/stt`, {
         method: 'POST',
         headers: {
           'content-type': blob.type || 'audio/webm',
-          'x-stt-lang': useStore.getState().sttLang === 'te-IN' ? 'te' : 'en',
+          'x-stt-lang': getSttLang() === 'te-IN' ? 'te' : 'en',
         },
         body: blob,
       })
@@ -611,13 +638,14 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
 
       // His own voice, come back through the microphone. The raised guard
       // threshold stops most of it at the door; this catches the rest.
-      if (isEcho(said, speakingNow())) {
+      if (isEcho(said, getSpeakingNow())) {
         drop('echo of his own voice')
         return
       }
 
       diag.heard = said
       diag.heardAt = Date.now()
+      if (mode !== 'wake' && !WAKE.test(said)) h.onPartial(said)
 
       if (mode === 'wake' && !flushAfterDrain) {
         if (WAKE.test(said) && Date.now() - lastWake > WAKE_DEBOUNCE) {
@@ -660,7 +688,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
     }
   }
 
-  vad = await startVad({
+  vad = await startVadFn({
     onStart: () => {
       const mode = h.mode()
       diag.mode = mode
@@ -669,11 +697,17 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       // Standing down mid-thought throws the thought away with it. Otherwise
       // held text would surface as the opening of the *next* conversation.
       if (mode === 'wake') assemble.cancel()
+      // In command mode (e.g., while he is saying "At your service, sir"),
+      // user speech should clear the idle timer and enter active listening.
+      if (mode === 'command') {
+        h.onSpeechStart()
+        return
+      }
       // The barge-in. In guard mode the user has started talking over him, and
       // because the guard threshold is high this is a real interruption rather
       // than leaked playback — so cut him off now, do not wait for the words.
       if (mode === 'guard') {
-        const since = speakingSince()
+        const since = getSpeakingSince()
         if (since && Date.now() - since < SELF_GUARD_MS) {
           diag.selfGuarded++
           return
@@ -682,6 +716,7 @@ async function startElevenVoice(h: VoiceHandlers): Promise<Voice> {
       }
     },
     onEnd: (blob) => {
+      if (h.onEndCapture?.()) return
       pendingAudio.push(blob)
       void drain()
     },

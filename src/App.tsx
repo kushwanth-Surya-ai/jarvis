@@ -3,8 +3,8 @@ import { Scene } from './scene/Scene'
 import { Hud } from './ui/Hud'
 import { Ignition } from './ui/Ignition'
 import { Diagnostics } from './ui/Diagnostics'
-import { useStore } from './store'
-import { startVoice, type Voice, type VoiceMode } from './lib/voice'
+import { useStore, setLiveLevel } from './store'
+import { startVoice, WAKE, afterWake, type Voice, type VoiceMode } from './lib/voice'
 import { refineVoiceText } from './lib/voiceIntelligence'
 import { extractDataWidget, fromBridgeCard, type BridgeCard } from './lib/dataWidgets'
 import { createSpeaker, cycleVoice, currentVoiceName } from './lib/tts'
@@ -14,7 +14,7 @@ import * as hands from './lib/hands'
 import { listenForClap } from './lib/clap'
 import * as camera from './lib/camera'
 import * as kokoro from './lib/kokoro'
-import { TTS_ENGINE, env } from './config'
+import { TTS_ENGINE, BRIDGE_HTTP_URL, env } from './config'
 import { forTool, attention } from './lib/fillers'
 import {
   ask,
@@ -31,7 +31,7 @@ import {
   usingBridge,
   type Msg,
 } from './lib/brain'
-import { startAnalyser, micLevel } from './lib/audio'
+import { startAnalyser, micLevel, unlockMicAudio } from './lib/audio'
 import { probeCapabilities } from './lib/capabilities'
 
 /**
@@ -95,6 +95,25 @@ export default function App() {
   const voicePoll = useRef<ReturnType<typeof setInterval> | null>(null)
   const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const thinkingFillerIdx = useRef(0)
+  const wisprControlHeld = useRef(false)
+  const wisprHeardSpeech = useRef(false)
+  const wisprArmedAt = useRef(0)
+  const wisprVerifyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const releaseWisprControl = (dismiss = false) => {
+    if (wisprVerifyTimer.current) {
+      clearTimeout(wisprVerifyTimer.current)
+      wisprVerifyTimer.current = null
+    }
+    wisprHeardSpeech.current = false
+    if (wisprControlHeld.current) {
+      wisprControlHeld.current = false
+      store.getState().setWispr({ active: false })
+      void fetch(`${BRIDGE_HTTP_URL}${dismiss ? '/wispr/dismiss' : '/wispr/stop'}`, {
+        method: 'POST',
+      }).catch(() => {})
+    }
+  }
 
   // -- helpers --------------------------------------------------------------
 
@@ -111,6 +130,7 @@ export default function App() {
   const goDormant = () => {
     clearIdle()
     silence()
+    releaseWisprControl(true)
     turn.current++
     const s = store.getState()
     s.setCaption('')
@@ -321,9 +341,16 @@ export default function App() {
         music.duck(false)
         store.getState().setActiveTool(null)
         music.working(false)
-        // Stay open. Having to say his name again to add one more sentence is
-        // the difference between a conversation and a vending machine.
-        listen(FOLLOW_UP_MS)
+        // In Wispr-only mode, drop back to dormant wake-listening right away
+        // so "Hey Jarvis" immediately reactivates Wispr Flow on the next turn.
+        const w = store.getState().wispr
+        if (w.enabled && w.running) {
+          goDormant()
+        } else {
+          // Stay open. Having to say his name again to add one more sentence is
+          // the difference between a conversation and a vending machine.
+          listen(FOLLOW_UP_MS)
+        }
       }
     }
   }
@@ -367,6 +394,7 @@ export default function App() {
     }
 
     store.getState().setError(null)
+    store.getState().setCaption('')
     sfx.play('wake')
 
     // "Jarvis, what's happening in AI this week" in one breath. Waiting for a
@@ -380,6 +408,34 @@ export default function App() {
     }
 
     store.getState().setPhase('waking')
+
+    const w = store.getState().wispr
+    if (w.enabled && w.running && w.trusted) {
+      // Do not play spoken greeting while Wispr Flow hands-free starts listening.
+      wisprHeardSpeech.current = false
+      wisprArmedAt.current = Date.now() + 1200
+      wisprControlHeld.current = true
+      store.getState().setWispr({ active: true })
+      setTimeout(() => {
+        if (!wisprControlHeld.current) return
+        void fetch(`${BRIDGE_HTTP_URL}/wispr/start`, { method: 'POST' })
+          .then((r) => r.json())
+          .then((res: { ok?: boolean; dictating?: boolean }) => {
+            if (!res.ok) {
+              wisprControlHeld.current = false
+              wisprHeardSpeech.current = false
+              store.getState().setWispr({ active: false })
+            }
+          })
+          .catch(() => {
+            wisprControlHeld.current = false
+            wisprHeardSpeech.current = false
+            store.getState().setWispr({ active: false })
+          })
+      }, 160)
+      listen(AWAIT_SPEECH_MS)
+      return
+    }
 
     // Answer to his name. Deliberately NOT awaited any more: the microphone is
     // already open and the echo filter knows his voice, so the user can talk
@@ -403,6 +459,9 @@ export default function App() {
     s.setTranscribing(false)
     if (phase === 'offline' || phase === 'boot') return
     if (phase === 'dormant' && !spaceHeld.current) return
+    if (wisprControlHeld.current && Date.now() >= wisprArmedAt.current - 600) {
+      wisprHeardSpeech.current = true
+    }
 
     const wasBusy =
       phase === 'thinking' || phase === 'tooling' || phase === 'speaking'
@@ -421,6 +480,25 @@ export default function App() {
     store.getState().setPhase('listening')
   }
 
+  const tryHandleClearChat = (raw: string): boolean => {
+    const cleaned = raw.replace(LEADING_NAME, '').trim()
+    const CLEAR_CHAT =
+      /^(?:(?:okay|ok|please)[,\s]+)*(?:clear|wipe)(?:\s+(?:all|every)(?:\s+of)?)?(?:\s+(?:it|that|this|the\s+chat|chat|conversation|the\s+history|history|screen|transcript|everything|all))?(?:\s+off)?[.!?]*$/i
+    if (!CLEAR_CHAT.test(cleaned)) return false
+    const s = store.getState()
+    s.setDraft('', false)
+    s.setCaption('')
+    s.setDataWidget(null)
+    s.clearScreen('transcript')
+    if (spaceHeld.current) {
+      clearIdle()
+      s.setPhase('listening')
+    } else {
+      goDormant()
+    }
+    return true
+  }
+
   const onUtterance = (text: string) => {
     const s = store.getState()
     const phase = s.phase
@@ -434,29 +512,24 @@ export default function App() {
       onWake('')
       return
     }
+    if (s.wispr.enabled && s.wispr.running) {
+      if (WAKE.test(text)) {
+        onWake(afterWake(text))
+      } else if (/^(?:stop|cancel|quiet|enough|shut\s+up)[.!?]*$/i.test(text.trim())) {
+        goDormant()
+      }
+      return
+    }
     const said = text.replace(LEADING_NAME, '').trim()
     if (!said) {
       listen(AWAIT_SPEECH_MS)
       return
     }
 
-    const CLEAR_CHAT =
-      /^(?:clear(?:\s+(?:it|that|this|the\s+chat|chat|conversation|history|screen|transcript|everything|all))?(?:\s+off)?|wipe(?:\s+(?:it|the\s+chat|chat|screen|transcript))?)[.!?]*$/i
     const CLEAR_DRAFT =
       /^(?:delete(?:\s+(?:it|that|this|all))?|erase(?:\s+(?:it|that|this))?|scratch\s+that|never\s*mind|cancel(?:\s+(?:it|that))?)[.!?]*$/i
 
-    if (CLEAR_CHAT.test(said)) {
-      const s = store.getState()
-      s.setDraft('', false)
-      s.setCaption('')
-      s.setDataWidget(null)
-      s.clearScreen('transcript')
-      if (spaceHeld.current) {
-        clearIdle()
-        s.setPhase('listening')
-      } else {
-        goDormant()
-      }
+    if (tryHandleClearChat(said)) {
       return
     }
 
@@ -484,12 +557,14 @@ export default function App() {
   const submitText = (raw: string) => {
     const text = raw.trim()
     if (!text) return
+    releaseWisprControl()
     const p = store.getState().phase
     if (p === 'offline' || p === 'boot') return
     clearIdle()
     store.getState().setError(null)
     store.getState().setCaption('')
     store.getState().setDraft('', false)
+    if (tryHandleClearChat(text)) return
     if (p === 'thinking' || p === 'tooling' || p === 'speaking') {
       turn.current++
       interrupt()
@@ -557,6 +632,11 @@ export default function App() {
 
     // Must happen inside the click handler — browsers won't start an
     // AudioContext or speech synthesis without a user gesture.
+    try {
+      unlockMicAudio()
+    } catch {
+      /* AudioContext unavailable in headless/non-browser env */
+    }
     await sfx.unlockAudio()
     music.enable()
     music.startAmbient()
@@ -711,6 +791,20 @@ export default function App() {
     await probeCapabilities()
     store.getState().setVoice(currentVoiceName())
 
+    void fetch(`${BRIDGE_HTTP_URL}/wispr/status`)
+      .then((r) => r.json())
+      .then((st: { ok?: boolean; trusted?: boolean; wisprRunning?: boolean }) => {
+        const running = Boolean(st.wisprRunning)
+        const trusted = Boolean(st.trusted)
+        store.getState().setWispr({
+          running,
+          trusted,
+          mode: running ? 'wispr-only' : 'builtin',
+          note: '',
+        })
+      })
+      .catch(() => {})
+
     // One voice loop, started once, running until the page closes.
     voice.current = await startVoice({
       mode,
@@ -718,6 +812,17 @@ export default function App() {
       onSpeechStart,
       onPartial,
       onTranscribing,
+      onEndCapture: () => {
+        if (wisprControlHeld.current) {
+          // Only stop Wispr Flow after real post-wake speech was heard AND the
+          // startup grace window passed — never let pre-wake noise turn it off.
+          if (wisprHeardSpeech.current && Date.now() >= wisprArmedAt.current) {
+            releaseWisprControl(false)
+          }
+          return true
+        }
+        return false
+      },
       onUtterance,
       onError: (message: string) => {
         store.getState().setError(message)
@@ -771,7 +876,7 @@ export default function App() {
         st.phase === 'speaking' && speaker.current
           ? speaker.current.level()
           : micLevel()
-      st.setLevel(lvl)
+      setLiveLevel(lvl)
       raf = requestAnimationFrame(pump)
     }
     pump()

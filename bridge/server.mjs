@@ -22,6 +22,7 @@ import { lookupCard, readCachedImage } from './google_bridge.mjs'
 import { prewarmTopEntities, resolvePronouns, routeTier0 } from './router.mjs'
 import { isOllamaReady, streamOllamaGrounded } from './ollama.mjs'
 import {
+  buildMacContextSummary,
   parseMacAction,
   refreshMacIndex,
   resolvePendingMacConfirm,
@@ -35,17 +36,27 @@ import {
   searchPersonalPhotos,
   searchWebGallery,
 } from './gallery.mjs'
+import {
+  createMacContactsStore,
+  deleteContactAlias,
+  loadAliases,
+  parseContactsCommand,
+  resetAllAliases,
+  resolvePendingContactsConfirm,
+  runContactsCommand,
+  setContactAlias,
+} from './contacts.mjs'
 import { displayServer } from './panels.mjs'
 import { uiServer } from './ui.mjs'
 import { chromeAvailable, chromeServer } from './chrome.mjs'
 import { visionServer } from './vision.mjs'
 import { homedir, tmpdir } from 'node:os'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 const execFileAsync = promisify(execFile)
 
@@ -53,6 +64,43 @@ const LOCAL_STT_PYTHON = join(homedir(), '.jarvis', 'stt-venv', 'bin', 'python')
 const LOCAL_STT_SCRIPT = fileURLToPath(
   new URL('./stt_worker.py', import.meta.url),
 )
+const WISPR_SRC = fileURLToPath(
+  new URL('./wispr_trigger.swift', import.meta.url),
+)
+const WISPR_BIN = join(homedir(), '.jarvis', 'bin', 'jarvis-wispr')
+let wisprSafetyTimer = null
+
+function ensureWisprBinary() {
+  if (process.platform !== 'darwin') return null
+  if (
+    !existsSync(WISPR_BIN) ||
+    statSync(WISPR_SRC).mtimeMs > statSync(WISPR_BIN).mtimeMs
+  ) {
+    mkdirSync(join(homedir(), '.jarvis', 'bin'), { recursive: true })
+    execFileSync('swiftc', ['-O', WISPR_SRC, '-o', WISPR_BIN], {
+      timeout: 30_000,
+    })
+  }
+  return WISPR_BIN
+}
+
+async function runWispr(cmd) {
+  if (process.platform !== 'darwin') {
+    return { ok: false, trusted: false, wisprRunning: false, error: 'darwin-only' }
+  }
+  try {
+    const bin = ensureWisprBinary()
+    const { stdout } = await execFileAsync(bin, [cmd], { timeout: 5000 })
+    return JSON.parse(stdout.trim())
+  } catch (err) {
+    return {
+      ok: false,
+      trusted: false,
+      wisprRunning: false,
+      error: err?.message || 'wispr-helper-failed',
+    }
+  }
+}
 const localSttAvailable =
   existsSync(LOCAL_STT_PYTHON) && existsSync(LOCAL_STT_SCRIPT)
 
@@ -104,8 +152,30 @@ function ensureLocalStt() {
   return proc
 }
 
+let sttHotwords = 'Jarvis, Antigravity, WhatsApp'
+
+function warmSttHotwords() {
+  if (!localSttAvailable || elevenKey()) return
+  const store = createMacContactsStore()
+  void store
+    .listContacts()
+    .then((res) => {
+      if (!res?.ok || !Array.isArray(res.contacts)) return
+      const names = new Set(['Jarvis', 'Antigravity', 'WhatsApp'])
+      for (const c of res.contacts) {
+        const first = String(c.givenName || '').trim()
+        if (first && /^[A-Za-z]{2,16}$/.test(first)) names.add(first)
+        if (names.size >= 12) break
+      }
+      sttHotwords = [...names].join(', ')
+      console.log(`[jarvis] stt hotwords loaded (${names.size} names)`)
+    })
+    .catch(() => {})
+}
+
 if (localSttAvailable && !elevenKey()) {
   ensureLocalStt()
+  warmSttHotwords()
 }
 
 async function transcribeLocal(audioBuf, ext, language) {
@@ -119,7 +189,7 @@ async function transcribeLocal(audioBuf, ext, language) {
       const timer = setTimeout(() => {
         sttPending.delete(id)
         resolve('')
-      }, 15_000)
+      }, 30_000)
       sttPending.set(id, {
         resolve: (txt) => {
           clearTimeout(timer)
@@ -127,8 +197,12 @@ async function transcribeLocal(audioBuf, ext, language) {
         },
       })
       proc.stdin.write(
-        JSON.stringify({ id, path: audioPath, language: language || null }) +
-          '\n',
+        JSON.stringify({
+          id,
+          path: audioPath,
+          language: language || null,
+          hotwords: sttHotwords,
+        }) + '\n',
       )
     })
   } finally {
@@ -498,8 +572,9 @@ reach it" lands heavier than "It's impossible", and that is how you signal
 weight, since your tone will not.
 
 Plain spoken prose only. No markdown, no bullet points, no headings, no emoji,
-no asterisks, no lists. Write numbers, dates and times as you would say them:
-"eight fifteen", "the first of August" — never "8:15" or "2026-08-01".
+no asterisks, no lists. Always write numbers, dates, and times using digits
+(e.g. "8:15 PM", "December 31, 2026", "42%") — never spell numbers, dates, or
+times out in words like "eight fifteen" or "the thirty-first of December".
 
 `
 const PROMPT_BLADES = `The blades — the ONLY surface:
@@ -615,6 +690,10 @@ const SYSTEM_PROMPT = [
   DISABLED.has('camera') ? '' : PROMPT_EYES,
   PROMPT_TOOLS,
 ].join('')
+
+function buildSystemPrompt() {
+  return `${SYSTEM_PROMPT}\n\n${buildMacContextSummary()}`
+}
 
 /**
  * ElevenLabs credentials, borrowed from the MCP server config.
@@ -833,7 +912,7 @@ function corsFor(req) {
   const headers = { vary: 'origin' }
   if (origin) {
     headers['access-control-allow-origin'] = origin
-    headers['access-control-allow-headers'] = 'content-type'
+    headers['access-control-allow-headers'] = 'content-type, x-stt-lang'
   }
   return headers
 }
@@ -878,6 +957,51 @@ const handleRequest = async (req, res) => {
     )
   }
 
+  if (req.method === 'GET' && req.url === '/wispr/status') {
+    const result = await runWispr('status')
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify(result))
+  }
+
+  if (req.method === 'POST' && req.url === '/wispr/prompt') {
+    const result = await runWispr('prompt')
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify(result))
+  }
+
+  if (req.method === 'POST' && req.url === '/wispr/start') {
+    if (wisprSafetyTimer) clearTimeout(wisprSafetyTimer)
+    const result = await runWispr('handsfree-on')
+    if (result.ok) {
+      wisprSafetyTimer = setTimeout(() => {
+        wisprSafetyTimer = null
+        void runWispr('dismiss')
+      }, 25_000)
+    }
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify(result))
+  }
+
+  if (req.method === 'POST' && req.url === '/wispr/stop') {
+    if (wisprSafetyTimer) {
+      clearTimeout(wisprSafetyTimer)
+      wisprSafetyTimer = null
+    }
+    const result = await runWispr('handsfree-off')
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify(result))
+  }
+
+  if (req.method === 'POST' && req.url === '/wispr/dismiss') {
+    if (wisprSafetyTimer) {
+      clearTimeout(wisprSafetyTimer)
+      wisprSafetyTimer = null
+    }
+    const result = await runWispr('dismiss')
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify(result))
+  }
+
   // Serve local image files to the page. Screenshots and generated art land on
   // disk as absolute paths, and a page served over http can't read file:// —
   // so the bridge, which can, hands them over.
@@ -918,7 +1042,39 @@ const handleRequest = async (req, res) => {
       })
       return res.end(body)
     } catch {
-      res.writeHead(404, cors)
+      if (req.method === 'GET' && req.url === '/contacts/aliases') {
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ aliases: loadAliases() }))
+  }
+
+  if (req.method === 'POST' && req.url === '/contacts/action') {
+    try {
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const store = createMacContactsStore()
+      if (body.action === 'copy' && typeof body.text === 'string') {
+        await store.copyText(body.text)
+      } else if (body.action === 'openUrl' && typeof body.url === 'string') {
+        await store.openUrl(body.url)
+      } else if (body.action === 'openContacts') {
+        await store.openContactsApp(body.query)
+      } else if (body.action === 'setAlias' && body.alias && body.contactId) {
+        setContactAlias(body.alias, body.contactId, body.fullName || '')
+      } else if (body.action === 'deleteAlias' && body.alias) {
+        deleteContactAlias(body.alias)
+      } else if (body.action === 'resetAliases') {
+        resetAllAliases()
+      }
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, aliases: loadAliases() }))
+    } catch (err) {
+      res.writeHead(400, cors)
+      return res.end(String(err?.message ?? err))
+    }
+  }
+
+  res.writeHead(404, cors)
       return res.end('not found')
     }
   }
@@ -934,7 +1090,39 @@ const handleRequest = async (req, res) => {
         return res.end('forbidden')
       }
       if (!existsSync(abs)) {
-        res.writeHead(404, cors)
+        if (req.method === 'GET' && req.url === '/contacts/aliases') {
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ aliases: loadAliases() }))
+  }
+
+  if (req.method === 'POST' && req.url === '/contacts/action') {
+    try {
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const store = createMacContactsStore()
+      if (body.action === 'copy' && typeof body.text === 'string') {
+        await store.copyText(body.text)
+      } else if (body.action === 'openUrl' && typeof body.url === 'string') {
+        await store.openUrl(body.url)
+      } else if (body.action === 'openContacts') {
+        await store.openContactsApp(body.query)
+      } else if (body.action === 'setAlias' && body.alias && body.contactId) {
+        setContactAlias(body.alias, body.contactId, body.fullName || '')
+      } else if (body.action === 'deleteAlias' && body.alias) {
+        deleteContactAlias(body.alias)
+      } else if (body.action === 'resetAliases') {
+        resetAllAliases()
+      }
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, aliases: loadAliases() }))
+    } catch (err) {
+      res.writeHead(400, cors)
+      return res.end(String(err?.message ?? err))
+    }
+  }
+
+  res.writeHead(404, cors)
         return res.end('not found')
       }
       const ext = abs.split('.').pop()?.toLowerCase() ?? 'jpg'
@@ -951,7 +1139,39 @@ const handleRequest = async (req, res) => {
     const id = req.url.slice('/cache/img/'.length).split('?')[0]
     const cached = readCachedImage(id)
     if (!cached) {
-      res.writeHead(404, cors)
+      if (req.method === 'GET' && req.url === '/contacts/aliases') {
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ aliases: loadAliases() }))
+  }
+
+  if (req.method === 'POST' && req.url === '/contacts/action') {
+    try {
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const store = createMacContactsStore()
+      if (body.action === 'copy' && typeof body.text === 'string') {
+        await store.copyText(body.text)
+      } else if (body.action === 'openUrl' && typeof body.url === 'string') {
+        await store.openUrl(body.url)
+      } else if (body.action === 'openContacts') {
+        await store.openContactsApp(body.query)
+      } else if (body.action === 'setAlias' && body.alias && body.contactId) {
+        setContactAlias(body.alias, body.contactId, body.fullName || '')
+      } else if (body.action === 'deleteAlias' && body.alias) {
+        deleteContactAlias(body.alias)
+      } else if (body.action === 'resetAliases') {
+        resetAllAliases()
+      }
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, aliases: loadAliases() }))
+    } catch (err) {
+      res.writeHead(400, cors)
+      return res.end(String(err?.message ?? err))
+    }
+  }
+
+  res.writeHead(404, cors)
       return res.end('not found')
     }
     res.writeHead(200, {
@@ -1117,7 +1337,39 @@ const handleRequest = async (req, res) => {
       }
 
       if (!result) {
-        res.writeHead(404, cors)
+        if (req.method === 'GET' && req.url === '/contacts/aliases') {
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ aliases: loadAliases() }))
+  }
+
+  if (req.method === 'POST' && req.url === '/contacts/action') {
+    try {
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const store = createMacContactsStore()
+      if (body.action === 'copy' && typeof body.text === 'string') {
+        await store.copyText(body.text)
+      } else if (body.action === 'openUrl' && typeof body.url === 'string') {
+        await store.openUrl(body.url)
+      } else if (body.action === 'openContacts') {
+        await store.openContactsApp(body.query)
+      } else if (body.action === 'setAlias' && body.alias && body.contactId) {
+        setContactAlias(body.alias, body.contactId, body.fullName || '')
+      } else if (body.action === 'deleteAlias' && body.alias) {
+        deleteContactAlias(body.alias)
+      } else if (body.action === 'resetAliases') {
+        resetAllAliases()
+      }
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, aliases: loadAliases() }))
+    } catch (err) {
+      res.writeHead(400, cors)
+      return res.end(String(err?.message ?? err))
+    }
+  }
+
+  res.writeHead(404, cors)
         return res.end('no image')
       }
       if (topicImgCache.size > 40) {
@@ -1132,7 +1384,39 @@ const handleRequest = async (req, res) => {
       return res.end(result.buf)
     } catch {
       if (res.headersSent) return res.destroy()
-      res.writeHead(404, cors)
+      if (req.method === 'GET' && req.url === '/contacts/aliases') {
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ aliases: loadAliases() }))
+  }
+
+  if (req.method === 'POST' && req.url === '/contacts/action') {
+    try {
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const store = createMacContactsStore()
+      if (body.action === 'copy' && typeof body.text === 'string') {
+        await store.copyText(body.text)
+      } else if (body.action === 'openUrl' && typeof body.url === 'string') {
+        await store.openUrl(body.url)
+      } else if (body.action === 'openContacts') {
+        await store.openContactsApp(body.query)
+      } else if (body.action === 'setAlias' && body.alias && body.contactId) {
+        setContactAlias(body.alias, body.contactId, body.fullName || '')
+      } else if (body.action === 'deleteAlias' && body.alias) {
+        deleteContactAlias(body.alias)
+      } else if (body.action === 'resetAliases') {
+        resetAllAliases()
+      }
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, aliases: loadAliases() }))
+    } catch (err) {
+      res.writeHead(400, cors)
+      return res.end(String(err?.message ?? err))
+    }
+  }
+
+  res.writeHead(404, cors)
       return res.end('topic image unavailable')
     }
   }
@@ -1474,6 +1758,38 @@ const handleRequest = async (req, res) => {
     }
   }
 
+  if (req.method === 'GET' && req.url === '/contacts/aliases') {
+    res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ aliases: loadAliases() }))
+  }
+
+  if (req.method === 'POST' && req.url === '/contacts/action') {
+    try {
+      const chunks = []
+      for await (const ch of req) chunks.push(ch)
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const store = createMacContactsStore()
+      if (body.action === 'copy' && typeof body.text === 'string') {
+        await store.copyText(body.text)
+      } else if (body.action === 'openUrl' && typeof body.url === 'string') {
+        await store.openUrl(body.url)
+      } else if (body.action === 'openContacts') {
+        await store.openContactsApp(body.query)
+      } else if (body.action === 'setAlias' && body.alias && body.contactId) {
+        setContactAlias(body.alias, body.contactId, body.fullName || '')
+      } else if (body.action === 'deleteAlias' && body.alias) {
+        deleteContactAlias(body.alias)
+      } else if (body.action === 'resetAliases') {
+        resetAllAliases()
+      }
+      res.writeHead(200, { ...cors, 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, aliases: loadAliases() }))
+    } catch (err) {
+      res.writeHead(400, cors)
+      return res.end(String(err?.message ?? err))
+    }
+  }
+
   res.writeHead(404, cors)
   res.end()
 }
@@ -1760,7 +2076,7 @@ wss.on('connection', (socket) => {
           cwd: WORKSPACE,
           model: process.env.JARVIS_MODEL,
           allowWrites: ALLOW_WRITES,
-          systemPrompt: SYSTEM_PROMPT,
+          systemPrompt: buildSystemPrompt(),
         })
       : query({
     prompt: userMessages(),
@@ -1796,7 +2112,7 @@ wss.on('connection', (socket) => {
       // tuned for a coding agent — verbose, file-oriented, and a large chunk
       // of input tokens on every turn. Replacing it makes the persona stick,
       // keeps answers short enough to speak, and cuts cost per turn.
-      systemPrompt: SYSTEM_PROMPT,
+      systemPrompt: buildSystemPrompt(),
       // Run from JARVIS's own workspace rather than the home directory. MCP
       // discovery does not depend on it — settingSources is empty and the
       // servers are passed in explicitly above — and file tools resolve
@@ -2066,6 +2382,45 @@ wss.on('connection', (socket) => {
           }
         }
 
+        if (sessionCtx.pendingContactsConfirm && answering === id) {
+          try {
+            const cConfirm = await resolvePendingContactsConfirm(
+              resolvedText,
+              sessionCtx,
+              id ?? undefined,
+            )
+            if (cConfirm && answering === id) {
+              if (cConfirm.card) {
+                send({ type: 'card', id, card: cConfirm.card })
+              }
+              sessionCtx.turns.push({ role: 'jarvis', text: cConfirm.answer, ts: Date.now() })
+              sendTurn({ type: 'text', delta: cConfirm.answer })
+              sendTurn({ type: 'done', text: cConfirm.answer, costUsd: 0 })
+              return
+            }
+          } catch (err) {
+            console.warn('[jarvis] contacts_confirm failed:', err?.message ?? err)
+          }
+        }
+
+        const contactsCmd = parseContactsCommand(resolvedText, Boolean(sessionCtx.activeContact))
+        if (contactsCmd && answering === id) {
+          try {
+            const cResult = await runContactsCommand(contactsCmd, sessionCtx, id ?? undefined)
+            if (cResult && answering === id) {
+              if (cResult.card) {
+                send({ type: 'card', id, card: cResult.card })
+              }
+              sessionCtx.turns.push({ role: 'jarvis', text: cResult.answer, ts: Date.now() })
+              sendTurn({ type: 'text', delta: cResult.answer })
+              sendTurn({ type: 'done', text: cResult.answer, costUsd: 0 })
+              return
+            }
+          } catch (err) {
+            console.warn('[jarvis] contacts failed:', err?.message ?? err)
+          }
+        }
+
         const tier0 = routeTier0(resolvedText, sessionCtx)
         if (tier0 && answering === id) {
           sessionCtx.turns.push({ role: 'jarvis', text: tier0.answer, ts: Date.now() })
@@ -2074,21 +2429,24 @@ wss.on('connection', (socket) => {
           return
         }
 
-        const macAction = parseMacAction(resolvedText)
-        if (macAction && answering === id) {
-          try {
-            const macResult = await runMacAction(macAction, sessionCtx, id ?? undefined)
-            if (macResult && answering === id) {
-              if (macResult.card) {
-                send({ type: 'card', id, card: macResult.card })
+        const earlyGalleryCmd = parseGalleryCommand(resolvedText, Boolean(sessionCtx.activeGallery))
+        if (!earlyGalleryCmd) {
+          const macAction = parseMacAction(resolvedText)
+          if (macAction && answering === id) {
+            try {
+              const macResult = await runMacAction(macAction, sessionCtx, id ?? undefined)
+              if (macResult && answering === id) {
+                if (macResult.card) {
+                  send({ type: 'card', id, card: macResult.card })
+                }
+                sessionCtx.turns.push({ role: 'jarvis', text: macResult.answer, ts: Date.now() })
+                sendTurn({ type: 'text', delta: macResult.answer })
+                sendTurn({ type: 'done', text: macResult.answer, costUsd: 0 })
+                return
               }
-              sessionCtx.turns.push({ role: 'jarvis', text: macResult.answer, ts: Date.now() })
-              sendTurn({ type: 'text', delta: macResult.answer })
-              sendTurn({ type: 'done', text: macResult.answer, costUsd: 0 })
-              return
+            } catch (err) {
+              console.warn('[jarvis] mac_actions failed:', err?.message ?? err)
             }
-          } catch (err) {
-            console.warn('[jarvis] mac_actions failed:', err?.message ?? err)
           }
         }
 

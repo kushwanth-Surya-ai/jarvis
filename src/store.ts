@@ -248,12 +248,21 @@ type State = {
   awaitingApproval: boolean
   transcribing: boolean
   dataWidget: DataWidgetData | null
+  wispr: {
+    enabled: boolean
+    active: boolean
+    trusted: boolean
+    running: boolean
+    mode: 'off' | 'wispr-only' | 'builtin'
+    note: string
+  }
 
   setVoice: (v: string) => void
   setSttLang: (lang: 'en-IN' | 'te-IN') => void
   setDraft: (text: string, awaitingApproval?: boolean) => void
   setTranscribing: (t: boolean) => void
   setDataWidget: (w: DataWidgetData | null) => void
+  setWispr: (patch: Partial<State['wispr']>) => void
   setGestures: (on: boolean) => void
   setLooking: (why: string | null) => void
   setBootNote: (n: string) => void
@@ -304,6 +313,14 @@ export const useStore = create<State>((set) => ({
   awaitingApproval: false,
   transcribing: false,
   dataWidget: null,
+  wispr: {
+    enabled: true,
+    active: false,
+    trusted: false,
+    running: false,
+    mode: 'wispr-only',
+    note: '',
+  },
 
   setVoice: (voice) => set({ voice }),
   setSttLang: (sttLang) => set({ sttLang }),
@@ -311,6 +328,7 @@ export const useStore = create<State>((set) => ({
     set({ draftText, awaitingApproval }),
   setTranscribing: (transcribing) => set({ transcribing }),
   setDataWidget: (dataWidget) => set({ dataWidget }),
+  setWispr: (patch) => set((s) => ({ wispr: { ...s.wispr, ...patch } })),
   setGestures: (gestures) => set({ gestures }),
   setLooking: (looking) => set({ looking }),
   setBootNote: (bootNote) => set({ bootNote }),
@@ -438,6 +456,18 @@ export const useStore = create<State>((set) => ({
     }),
 }))
 
+/**
+ * High-frequency 0..1 audio loudness read by Scene and Hud meter refs without
+ * triggering 60fps Zustand/React re-renders.
+ */
+let liveLevelValue = 0
+export function setLiveLevel(v: number) {
+  liveLevelValue = v
+}
+export function getLiveLevel(): number {
+  return liveLevelValue
+}
+
 /** Colour identity per phase — shared by the 3D scene and the 2D HUD. */
 export const phaseColor: Record<Phase, string> = {
   offline: '#0d4a4a',
@@ -470,7 +500,7 @@ export function accentFor(phase: Phase, ui: UiState): string {
 //   __jarvis.addOrbit({ id: 'moon', src: '/vite.svg', radius: 0.6, speed: 8,
 //                       size: 90, tilt: 25, opacity: 1, phase: 0 })
 //   __jarvis.fireEffect('glitch'); __jarvis.resetUi()
-if (import.meta.env.DEV) {
+if (import.meta.env?.DEV) {
   // Not `useStore.getState()` directly: zustand replaces the state object on
   // every set, so a captured snapshot's *actions* keep working while every
   // data field reads forever as it was at module load. `__jarvis.phase` said

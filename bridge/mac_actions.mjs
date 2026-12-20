@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -125,13 +125,14 @@ function loadIndex() {
         aliases: parsed.aliases ?? {},
         recents: Array.isArray(parsed.recents) ? parsed.recents : [],
         entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+        contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
         updatedAt: parsed.updatedAt ?? 0,
       }
     }
   } catch {
     /* corrupt index -> rebuild cleanly */
   }
-  return { aliases: {}, recents: [], entries: [], updatedAt: 0 }
+  return { aliases: {}, recents: [], entries: [], contacts: [], updatedAt: 0 }
 }
 
 function saveIndex(idx) {
@@ -222,6 +223,7 @@ export function refreshMacIndex(force = false) {
   }
 
   idx.entries = entries
+  idx.contacts = loadAllContactsFromAddressBook()
   idx.updatedAt = Date.now()
   saveIndex(idx)
   return idx
@@ -257,6 +259,42 @@ export function parseMacAction(text) {
     return { kind: 'recents', raw }
   }
 
+  // Contact count / list: "how many contacts do I have", "show all contacts"
+  if (
+    /\b(?:how\s+many\s+contacts|total\s+contacts|contacts\s+count|all\s+(?:my\s+)?contacts|show\s+(?:my\s+)?contacts)\b/i.test(
+      raw,
+    )
+  ) {
+    return { kind: 'contact_summary', raw }
+  }
+
+  // Reverse phone lookup: "whose number is 9398097533"
+  const reverseNum = raw.match(
+    /(?:whose\s+(?:number|phone)\s+is|who\s+is)\s+([+\d][\d\s-]{6,})[.!?]*$/i,
+  )
+  if (reverseNum) {
+    return { kind: 'contact_reverse', number: reverseNum[1].replace(/\D/g, ''), raw }
+  }
+
+  // Local Contacts lookup (100% local, never sent to cloud LLM)
+  if (!/^(?:open|launch|start)\b/i.test(raw)) {
+    const contactMatch =
+      raw.match(
+        /^(?:please\s+)?(?:show(?:\s+me)?|find(?:\s+me)?|get(?:\s+me)?|what\s+is|give\s+me)?\s*(.+?)(?:'s)?\s+(?:mobile|phone|cell|contact)\s*(?:number|no\.?|details?)?[.!?]*$/i,
+      ) ||
+      raw.match(/^(.+?)\s+(?:mobile|phone|contact)\s*(?:number|no\.?)?\s+(?:cheppu|chupinchu|ivvu)[.!?]*$/i) ||
+      raw.match(/^(?:contact|number\s+of|phone\s+of)\s+(.+?)[.!?]*$/i)
+    if (contactMatch) {
+      const target = contactMatch[1]
+        .replace(/^(?:the|my|for|of)\s+/i, '')
+        .replace(/[.!?]+$/g, '')
+        .trim()
+      if (target) {
+        return { kind: 'contact', target, raw }
+      }
+    }
+  }
+
   // Follow-up pronouns referring to the last found file/folder.
   if (/^(?:open|launch|start)\s+(?:it|that|this|the\s+folder|the\s+file)[.!?]*$/i.test(raw)) {
     return { kind: 'open_last', reveal: false, raw }
@@ -270,6 +308,22 @@ export function parseMacAction(text) {
       raw,
     )
   const wantFolder = /\b(?:folder|directory|dir)\b/i.test(raw)
+
+  // WhatsApp message: "send hi to Feroz in WhatsApp" / "text hi to Akhil on WhatsApp"
+  const waSend =
+    raw.match(
+      /^(?:please\s+)?(?:send|text|message|whatsapp)\s+(.+?)\s+to\s+(.+?)\s+(?:in|on|via)\s+whatsapp[.!?]*$/i,
+    ) ||
+    raw.match(
+      /^(?:please\s+)?(?:open\s+whatsapp\s+(?:and|then)\s+(?:send|text|message))\s+(.+?)\s+to\s+(.+?)[.!?]*$/i,
+    )
+  if (waSend) {
+    const message = waSend[1].replace(/^["']|["']$/g, '').trim()
+    const target = waSend[2].trim()
+    if (message && target) {
+      return { kind: 'whatsapp_send', target, message, raw }
+    }
+  }
 
   // Tanglish: "<target> open chey" / "<target> delete chey" / "<target> find chey"
   const tanglishOpen = raw.match(/^(.+?)\s+open\s+(?:chey|cheyi|karo)[.!?]*$/i)
@@ -559,6 +613,91 @@ export async function openPathOnMac(targetPath, { reveal = false, isApp = false 
   await execFileAsync('open', args, { timeout: 3000 })
 }
 
+function getAddressBookDbs() {
+  const abDir =
+    process.env.JARVIS_ADDRESSBOOK_DIR ||
+    join(getHome(), 'Library', 'Application Support', 'AddressBook')
+  const dbs = []
+  const rootDb = join(abDir, 'AddressBook-v22.abcddb')
+  if (existsSync(rootDb)) dbs.push(rootDb)
+  const sourcesDir = join(abDir, 'Sources')
+  if (existsSync(sourcesDir)) {
+    try {
+      for (const entry of readdirSync(sourcesDir)) {
+        const db = join(sourcesDir, entry, 'AddressBook-v22.abcddb')
+        if (existsSync(db)) dbs.push(db)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return dbs
+}
+
+function loadAllContactsFromAddressBook() {
+  const dbs = getAddressBookDbs()
+  const byName = new Map()
+  const sql = `SELECT trim(coalesce(r.ZFIRSTNAME,'') || ' ' || coalesce(r.ZLASTNAME,'')), coalesce(r.ZNICKNAME,''), coalesce(r.ZORGANIZATION,''), coalesce(p.ZFULLNUMBER,'') FROM ZABCDRECORD r LEFT JOIN ZABCDPHONENUMBER p ON p.ZOWNER = r.Z_PK WHERE r.ZFIRSTNAME IS NOT NULL OR r.ZLASTNAME IS NOT NULL OR r.ZNICKNAME IS NOT NULL OR r.ZORGANIZATION IS NOT NULL;`
+
+  for (const db of dbs) {
+    try {
+      const stdout = execFileSync(
+        'sqlite3',
+        ['-readonly', '-separator', '|', db, sql],
+        { encoding: 'utf8', timeout: 2500 },
+      )
+      for (const line of stdout.split('\n')) {
+        if (!line.trim()) continue
+        const [fullName, nick, org, phone] = line.split('|').map((s) => (s ?? '').trim())
+        const displayName = fullName || nick || org
+        if (!displayName) continue
+        const key = displayName.toLowerCase()
+        if (!byName.has(key)) {
+          byName.set(key, { name: displayName, nick, org, phones: [] })
+        }
+        if (phone && !byName.get(key).phones.includes(phone)) {
+          byName.get(key).phones.push(phone)
+        }
+      }
+    } catch {
+      /* ignore locked/empty db */
+    }
+  }
+  return [...byName.values()]
+}
+
+/**
+ * Query macOS Contacts 100% locally from the Mac Knowledge Index (never sent to LLM).
+ */
+export async function lookupLocalContact(target) {
+  const tokens = target
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+  if (tokens.length === 0) return []
+
+  const idx = refreshMacIndex()
+  const contacts = idx.contacts.length > 0 ? idx.contacts : loadAllContactsFromAddressBook()
+
+  const scored = []
+  for (const c of contacts) {
+    if (!c.phones || c.phones.length === 0) continue
+    const hay = `${c.name} ${c.nick ?? ''} ${c.org ?? ''}`.toLowerCase()
+    const matched = tokens.filter((t) => hay.includes(t)).length
+    if (matched === 0) continue
+    const ratio = matched / tokens.length
+    const exactBonus = c.name.toLowerCase() === target.toLowerCase() ? 0.2 : 0
+    scored.push({
+      name: c.name,
+      phones: c.phones,
+      score: Number((ratio + exactBonus).toFixed(2)),
+    })
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.name.length - b.name.length)
+  return scored.slice(0, 5)
+}
+
 function moveToTrash(targetPath) {
   const trashDir = getTrashDir()
   mkdirSync(trashDir, { recursive: true })
@@ -736,6 +875,66 @@ export async function resolvePendingMacConfirm(text, sessionCtx, requestId) {
     }
   }
 
+  if (pending.kind === 'whatsapp_send') {
+    if (/^(?:yes|yeah|yep|confirm|send\s+it|proceed|ok|okay|avunu|chey)[.!?]*$/i.test(raw)) {
+      sessionCtx.pendingMacConfirm = null
+      const digits = pending.phone.replace(/\D/g, '')
+      const phone = digits.length === 10 ? `91${digits}` : digits
+      const waUrl = `whatsapp://send?phone=${encodeURIComponent(phone)}&text=${encodeURIComponent(pending.message)}`
+      await openPathOnMac(waUrl)
+      return {
+        answer: `Opened WhatsApp chat with ${pending.name} with "${pending.message}" ready, sir.`,
+        card: {
+          requestId,
+          cardType: 'general',
+          visualType: 'none',
+          title: `WhatsApp · ${pending.name}`,
+          subtitle: 'Ready in WhatsApp',
+          facts: [
+            { label: 'To', value: `${pending.name} (${pending.phone})` },
+            { label: 'Message', value: pending.message },
+          ],
+          summary: `Opened WhatsApp with message "${pending.message}".`,
+        },
+      }
+    }
+    sessionCtx.pendingMacConfirm = null
+    return { answer: 'Cancelled WhatsApp message, sir.', card: null }
+  }
+
+  if (pending.kind === 'contact') {
+    const choices = pending.choices
+    let picked = null
+    if (/\b(?:1|1st|first|one)\b/i.test(lower)) picked = choices[0]
+    else if (/\b(?:2|2nd|second|two)\b/i.test(lower)) picked = choices[1]
+    else if (/\b(?:3|3rd|third|three)\b/i.test(lower)) picked = choices[2]
+    if (!picked) {
+      picked = choices.find((c) => lower.includes(c.name.toLowerCase())) ?? null
+    }
+    if (!picked) {
+      return {
+        answer: `Please say 1, 2, or ${choices.length}, or say cancel, sir.`,
+        card: null,
+      }
+    }
+    sessionCtx.pendingMacConfirm = null
+    return {
+      answer: `${picked.name}'s number is ${picked.phones[0]}, sir.`,
+      card: {
+        requestId,
+        cardType: 'general',
+        visualType: 'none',
+        title: picked.name,
+        subtitle: 'Mac Contacts (Local)',
+        facts: picked.phones.map((num, i) => ({
+          label: i === 0 ? 'Mobile' : `Number ${i + 1}`,
+          value: num,
+        })),
+        summary: `Local contact from your Mac.`,
+      },
+    }
+  }
+
   // kind === 'open'
   const choices = pending.choices
   let picked = null
@@ -790,6 +989,142 @@ export async function resolvePendingMacConfirm(text, sessionCtx, requestId) {
  * the query didn't match any local file/app (so the caller can fall back).
  */
 export async function runMacAction(action, sessionCtx, requestId) {
+  if (action.kind === 'whatsapp_send') {
+    const matches = await lookupLocalContact(action.target)
+    if (matches.length === 0) {
+      return {
+        answer: `I couldn't find ${action.target} in your Mac Contacts, sir. Say "Open WhatsApp" if you'd like me to open the app.`,
+        card: null,
+      }
+    }
+    const best = matches[0]
+    sessionCtx.pendingMacConfirm = {
+      kind: 'whatsapp_send',
+      name: best.name,
+      phone: best.phones[0],
+      message: action.message,
+      expiresAt: Date.now() + 15_000,
+    }
+    return {
+      answer: `Confirm sending "${action.message}" to ${best.name} on WhatsApp, sir?`,
+      card: {
+        requestId,
+        cardType: 'general',
+        visualType: 'none',
+        title: `WhatsApp · ${best.name}`,
+        subtitle: 'Confirm before opening chat',
+        facts: [
+          { label: 'To', value: `${best.name} (${best.phones[0]})` },
+          { label: 'Message', value: action.message },
+        ],
+        summary: 'Say "yes" to open this pre-filled message in WhatsApp, or "cancel".',
+        followUps: ['Yes', 'Cancel'],
+      },
+    }
+  }
+
+  if (action.kind === 'contact_summary') {
+    const idx = refreshMacIndex(true)
+    const total = idx.contacts.length
+    const withPhones = idx.contacts.filter((c) => c.phones?.length > 0)
+    return {
+      answer: `You have ${total} contacts indexed locally on your Mac, ${withPhones.length} with phone numbers, sir.`,
+      card: {
+        requestId,
+        cardType: 'general',
+        visualType: 'stat',
+        title: 'Mac Contacts Index',
+        subtitle: '100% Local · Never uploaded',
+        facts: [
+          { label: 'Total Contacts', value: String(total) },
+          { label: 'With Phone', value: String(withPhones.length) },
+        ],
+        summary: `All ${total} contacts are indexed locally in ~/.jarvis/mac_index.json.`,
+      },
+    }
+  }
+
+  if (action.kind === 'contact_reverse') {
+    const idx = refreshMacIndex()
+    const needle = action.number.slice(-8)
+    const hit = idx.contacts.find((c) =>
+      (c.phones ?? []).some((p) => p.replace(/\D/g, '').endsWith(needle)),
+    )
+    if (!hit) {
+      return {
+        answer: `I couldn't find any contact matching that number in your Mac Contacts, sir.`,
+        card: null,
+      }
+    }
+    return {
+      answer: `That number belongs to ${hit.name}, sir.`,
+      card: {
+        requestId,
+        cardType: 'general',
+        visualType: 'none',
+        title: hit.name,
+        subtitle: 'Mac Contacts (Local)',
+        facts: hit.phones.map((num, i) => ({
+          label: i === 0 ? 'Mobile' : `Number ${i + 1}`,
+          value: num,
+        })),
+        summary: 'Matched locally from your Mac Contacts.',
+      },
+    }
+  }
+
+  if (action.kind === 'contact') {
+    const matches = await lookupLocalContact(action.target)
+    if (matches.length === 0) {
+      return {
+        answer: `I couldn't find ${action.target} in your Mac Contacts, sir.`,
+        card: null,
+      }
+    }
+    const best = matches[0]
+    const lead = matches.length > 1 ? best.score - matches[1].score : 1
+    if (matches.length > 1 && lead < 0.25) {
+      const choices = matches.slice(0, 3)
+      sessionCtx.pendingMacConfirm = {
+        kind: 'contact',
+        choices,
+        expiresAt: Date.now() + 15_000,
+      }
+      const list = choices.map((c, i) => `${i + 1}, ${c.name}`).join('. ')
+      return {
+        answer: `I found ${choices.length} contacts. Which one, sir? ${list}.`,
+        card: {
+          requestId,
+          cardType: 'general',
+          visualType: 'none',
+          title: `Which "${action.target}"?`,
+          subtitle: 'Mac Contacts (Local)',
+          facts: choices.map((c, i) => ({
+            label: `${i + 1}. ${c.name}`,
+            value: c.phones[0],
+          })),
+          summary: 'Fetched locally from your Mac Contacts.',
+          followUps: [...choices.map((c, i) => `${i + 1}. ${c.name}`), 'Cancel'],
+        },
+      }
+    }
+    return {
+      answer: `${best.name}'s number is ${best.phones.join(' or ')}, sir.`,
+      card: {
+        requestId,
+        cardType: 'general',
+        visualType: 'none',
+        title: best.name,
+        subtitle: 'Mac Contacts (Local)',
+        facts: best.phones.map((num, i) => ({
+          label: i === 0 ? 'Mobile' : `Number ${i + 1}`,
+          value: num,
+        })),
+        summary: 'Fetched locally from your Mac Contacts.',
+      },
+    }
+  }
+
   if (action.kind === 'system') {
     return await queryMacSystem(action.metric, requestId)
   }
@@ -973,4 +1308,48 @@ export async function runMacAction(action, sessionCtx, requestId) {
       followUps: ['Open it', 'Show in Finder'],
     },
   }
+}
+
+/**
+ * Compact, privacy-safe summary of the user's Mac context (OS, timezone,
+ * Desktop/Documents/Downloads top items, recents, and Applications) so every
+ * LLM turn has live awareness of the local machine.
+ */
+export function buildMacContextSummary() {
+  const idx = refreshMacIndex()
+  const dirs = getKnownDirs()
+  const topIn = (root, limit = 12) =>
+    idx.entries
+      .filter((e) => dirname(e.path) === root)
+      .slice(0, limit)
+      .map((e) => `${e.name}${e.isDir ? '/' : ''}`)
+
+  const desktop = topIn(dirs.desktop, 12)
+  const downloads = topIn(dirs.downloads, 8)
+  const documents = topIn(dirs.documents, 8)
+  const recents = idx.recents.slice(0, 6).map((r) => r.name)
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+
+  let apps = []
+  try {
+    apps = readdirSync(dirs.applications)
+      .filter((a) => a.endsWith('.app'))
+      .map((a) => a.replace(/\.app$/, ''))
+      .slice(0, 20)
+  } catch {
+    /* ignore */
+  }
+
+  return [
+    `Mac Context (always available):`,
+    `- OS: ${process.platform} (${process.arch}), Home: ${getHome()}, Timezone: ${tz}`,
+    desktop.length ? `- Desktop top items: ${desktop.join(', ')}` : '',
+    documents.length ? `- Documents top items: ${documents.join(', ')}` : '',
+    downloads.length ? `- Downloads top items: ${downloads.join(', ')}` : '',
+    recents.length ? `- Recently accessed on Mac: ${recents.join(', ')}` : '',
+    apps.length ? `- Installed Applications sample: ${apps.join(', ')}` : '',
+    `- For Maps/directions or location queries, open Apple Maps (https://maps.apple.com/?q=...) or answer using the user's timezone (${tz}) and web search.`,
+  ]
+    .filter(Boolean)
+    .join('\n')
 }

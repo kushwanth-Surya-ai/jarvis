@@ -1,4 +1,4 @@
-import { getMic } from './audio'
+import { getAudioContext, getMic } from './audio'
 
 /**
  * Voice-activity detection and segment capture.
@@ -58,16 +58,17 @@ export type Vad = {
 
 /** How far above the noise floor the signal must rise to count as speech.
  *  The floor tracks the room, so this is a ratio, not an absolute level. */
-const TRIGGER_OVER_FLOOR = 2.5
+const TRIGGER_OVER_FLOOR = 2.1
 /** While he is speaking, demand this much more, so residual echo is ignored. */
 const GUARD_BOOST = 2.4
 /** Falling back below trigger×this ends the segment. Hysteresis stops a single
  *  dip mid-word from cutting a sentence in half. */
-const RELEASE_RATIO = 0.72
+const RELEASE_RATIO = 0.80
 
 /** Sustained energy for this long confirms speech rather than a knock or click. */
-const START_MS = 80
-const SILENCE_MS = 500
+const START_MS = 70
+const SILENCE_MS = 850
+const MIN_SPEECH_MS = 220
 const MAX_MS = 10000
 
 /** The floor adapts slowly upward (a fan spinning up) and quickly downward (a
@@ -109,19 +110,19 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
   }
 
   const mime = pickMime()
-  const ctx = new AudioContext()
+  const ctx = getAudioContext()
   // Some browsers start an AudioContext suspended even after a gesture; resume
   // is a no-op when it is already running, and retry on first interaction.
-  void ctx.resume()
+  if (ctx.state === 'suspended') void ctx.resume()
   const resumeOnGesture = () => {
     if (ctx.state === 'suspended') void ctx.resume()
     if (ctx.state === 'running') {
-      window.removeEventListener('pointerdown', resumeOnGesture)
-      window.removeEventListener('keydown', resumeOnGesture)
+      window.removeEventListener('pointerdown', resumeOnGesture, true)
+      window.removeEventListener('keydown', resumeOnGesture, true)
     }
   }
-  window.addEventListener('pointerdown', resumeOnGesture)
-  window.addEventListener('keydown', resumeOnGesture)
+  window.addEventListener('pointerdown', resumeOnGesture, true)
+  window.addEventListener('keydown', resumeOnGesture, true)
   const source = ctx.createMediaStreamSource(stream)
   const analyser = ctx.createAnalyser()
   analyser.fftSize = 1024
@@ -132,7 +133,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
   let stopped = false
   let guard = false
   let pushToTalk = false
-  let floor = 0.01
+  let floor = 0.006
   let smoothEnergy = 0
   let threshold = 0
 
@@ -143,7 +144,8 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
   let speaking = false
   let speechStartedAt = 0
   let lastLoud = 0
-  let raf = 0
+  let lastTickAt = performance.now()
+  let ticker: ReturnType<typeof setInterval> | null = null
 
   const rms = (): number => {
     analyser.getFloatTimeDomainData(buf)
@@ -156,13 +158,22 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
     parts = []
     try {
       recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size) parts.push(e.data)
+      }
+      recorder.start()
     } catch {
-      recorder = new MediaRecorder(stream)
+      try {
+        recorder = new MediaRecorder(stream)
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size) parts.push(e.data)
+        }
+        recorder.start()
+      } catch (err) {
+        recorder = null
+        h.onError(`Audio recording failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size) parts.push(e.data)
-    }
-    recorder.start()
   }
 
   const discardRecorder = () => {
@@ -190,6 +201,7 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
       const blob = new Blob(parts, { type })
       parts = []
       const ms = startedAt ? performance.now() - startedAt : 0
+      if (!pushToTalk && ms < MIN_SPEECH_MS) return
       h.onEnd(blob, ms)
     }
     rec.onstop = finalise
@@ -203,8 +215,17 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
 
   const tick = () => {
     if (stopped) return
-    raf = requestAnimationFrame(tick)
     if (ctx.state === 'suspended') void ctx.resume()
+
+    const now = performance.now()
+    if (now - lastTickAt > 2000 && (speaking || armedAt !== 0)) {
+      // Tab was throttled or device slept; discard partial silence recording.
+      armedAt = 0
+      speaking = false
+      speechStartedAt = 0
+      discardRecorder()
+    }
+    lastTickAt = now
 
     const energy = rms()
     smoothEnergy += (energy - smoothEnergy) * 0.5
@@ -219,7 +240,6 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
 
     threshold = floor * TRIGGER_OVER_FLOOR * (guard ? GUARD_BOOST : 1)
     const release = threshold * RELEASE_RATIO
-    const now = performance.now()
 
     if (!speaking) {
       if (pushToTalk) return
@@ -254,16 +274,43 @@ export async function startVad(h: VadHandlers): Promise<Vad> {
     }
   }
 
+  const isElectron =
+    typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)
+  const onVisChange = () => {
+    if (
+      !isElectron &&
+      typeof document !== 'undefined' &&
+      document.hidden &&
+      (speaking || armedAt !== 0)
+    ) {
+      armedAt = 0
+      speaking = false
+      speechStartedAt = 0
+      discardRecorder()
+    }
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisChange)
+  }
+
+  // 25Hz energy sampling uses far less CPU than 60fps rAF and continues
+  // running smoothly when the Electron top-bar widget is hidden.
+  ticker = setInterval(tick, 40)
   tick()
 
   return {
     stop: () => {
       stopped = true
-      cancelAnimationFrame(raf)
+      if (ticker) clearInterval(ticker)
+      ticker = null
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisChange)
+      }
+      window.removeEventListener('pointerdown', resumeOnGesture, true)
+      window.removeEventListener('keydown', resumeOnGesture, true)
       discardRecorder()
       try {
         source.disconnect()
-        void ctx.close()
       } catch {
         /* noop */
       }
