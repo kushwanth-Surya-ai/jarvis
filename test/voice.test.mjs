@@ -250,3 +250,15 @@ test('live bridge /stt transcribes spoken audio end-to-end when bridge is runnin
     await unlink(webmPath).catch(() => {})
   }
 })
+
+test('selectPreferredMic picks the built-in mic over Bluetooth buds, iPhone and virtual devices', () => {
+  const id = audio.selectPreferredMic([
+    { deviceId: 'default', label: 'Default - OnePlus Nord Buds 3 Pro (Bluetooth)' },
+    { deviceId: 'buds', label: 'OnePlus Nord Buds 3 Pro (Bluetooth)' },
+    { deviceId: 'bh', label: 'BlackHole 2ch (Virtual)' },
+    { deviceId: 'mb-mic', label: 'MacBook Air Microphone (Built-in)' },
+    { deviceId: 'phone', label: 'Kushwanth’s iPhone Microphone' },
+  ])
+  assert.equal(id, 'mb-mic')
+  assert.equal(audio.selectPreferredMic([{ deviceId: 'buds', label: 'Buds (Bluetooth)' }]), undefined)
+})

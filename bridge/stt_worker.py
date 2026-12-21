@@ -59,7 +59,10 @@ for line in sys.stdin:
             target_path,
             language=lang,
             beam_size=1,
-            vad_filter=False,
+            # Skip non-speech before decoding: noise used to be decoded in
+            # full, burning CPU and inventing phrases ("Thank you very much").
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
             condition_on_previous_text=False,
             no_speech_threshold=0.75,
             initial_prompt="Hey Jarvis.",

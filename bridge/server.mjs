@@ -196,7 +196,44 @@ if (localSttAvailable && !elevenKey()) {
   warmSttHotwords()
 }
 
-async function transcribeLocal(audioBuf, ext, language) {
+// One clip in the worker at a time, and at most STT_MAX_WAITING queued behind
+// it. In a noisy room every noise segment used to join an unbounded line, so
+// "Hey Jarvis" could wait behind seconds of backlog or hit the timeout and be
+// dropped. Newest wins: a displaced clip answers '' (logged, never silent).
+const STT_MAX_WAITING = 2
+let sttBusy = false
+const sttWaiting = []
+
+function transcribeLocal(audioBuf, ext, language) {
+  return new Promise((resolve, reject) => {
+    sttWaiting.push({ audioBuf, ext, language, resolve, reject })
+    while (sttWaiting.length > STT_MAX_WAITING) {
+      sttWaiting.shift().resolve('')
+      console.warn('[jarvis] stt backlog: dropped an older clip for a newer one')
+    }
+    void pumpStt()
+  })
+}
+
+async function pumpStt() {
+  if (sttBusy) return
+  const job = sttWaiting.shift()
+  if (!job) return
+  sttBusy = true
+  try {
+    job.resolve(await runLocalStt(job.audioBuf, job.ext, job.language))
+  } catch (err) {
+    console.error(`[jarvis] stt failed: ${err?.message || err}`)
+    // A full disk is not "nothing was said": surface it to the caller.
+    if (err?.code === 'ENOSPC') job.reject(err)
+    else job.resolve('')
+  } finally {
+    sttBusy = false
+    void pumpStt()
+  }
+}
+
+async function runLocalStt(audioBuf, ext, language) {
   const proc = ensureLocalStt()
   if (!proc) throw new Error('local STT unavailable')
   const audioPath = join(tmpdir(), `jarvis-stt-${randomUUID()}.${ext}`)
@@ -206,8 +243,9 @@ async function transcribeLocal(audioBuf, ext, language) {
     return await new Promise((resolve) => {
       const timer = setTimeout(() => {
         sttPending.delete(id)
+        console.warn('[jarvis] stt timed out after 15s')
         resolve('')
-      }, 30_000)
+      }, 15_000)
       sttPending.set(id, {
         resolve: (txt) => {
           clearTimeout(timer)
@@ -1771,7 +1809,7 @@ const handleRequest = async (req, res) => {
       res.writeHead(200, { ...cors, 'content-type': 'application/json' })
       return res.end(JSON.stringify({ text: (data.text ?? '').trim() }))
     } catch (err) {
-      res.writeHead(502, cors)
+      res.writeHead(err?.code === 'ENOSPC' ? 507 : 502, cors)
       return res.end(String(err?.message ?? err))
     }
   }

@@ -31,7 +31,14 @@ import {
   usingBridge,
   type Msg,
 } from './lib/brain'
-import { startAnalyser, micLevel, unlockMicAudio } from './lib/audio'
+import {
+  startAnalyser,
+  micLevel,
+  unlockMicAudio,
+  activeMicTrack,
+  resetMic,
+  selectPreferredMic,
+} from './lib/audio'
 import { probeCapabilities } from './lib/capabilities'
 
 /**
@@ -938,8 +945,8 @@ export default function App() {
       if (!wisprControlHeld.current) void refreshWispr()
     }, WISPR_STATUS_POLL_MS)
 
-    // One voice loop, started once, running until the page closes.
-    voice.current = await startVoice({
+    // One voice loop, restarted only when the microphone goes away.
+    const voiceHandlers: Parameters<typeof startVoice>[0] = {
       mode,
       onWake,
       onSpeechStart,
@@ -969,6 +976,47 @@ export default function App() {
       onError: (message: string) => {
         store.getState().setError(message)
       },
+    }
+    voice.current = await startVoice(voiceHandlers)
+
+    // Buds put in their case, a phone walking away, a device switched in
+    // System Settings: the open track dies and nothing used to reopen one.
+    let restarting = false
+    const restartVoice = async (why: string) => {
+      if (restarting) return
+      restarting = true
+      console.warn(`[jarvis] restarting voice loop: ${why}`)
+      try {
+        voice.current?.stop()
+        resetMic()
+        voice.current = await startVoice(voiceHandlers)
+        watchTrack()
+      } finally {
+        restarting = false
+      }
+    }
+    const watchTrack = () => {
+      activeMicTrack()?.addEventListener('ended', () => void restartVoice('mic track ended'), {
+        once: true,
+      })
+    }
+    watchTrack()
+    let deviceTimer: ReturnType<typeof setTimeout> | null = null
+    navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+      if (deviceTimer) clearTimeout(deviceTimer)
+      deviceTimer = setTimeout(async () => {
+        const track = activeMicTrack()
+        if (!track || track.readyState !== 'live') {
+          void restartVoice('mic gone')
+          return
+        }
+        const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(
+          (d) => d.kind === 'audioinput',
+        )
+        const builtIn = selectPreferredMic(inputs)
+        const onBuiltIn = inputs.some((d) => d.deviceId === builtIn && d.label === track.label)
+        if (builtIn && !onBuiltIn) void restartVoice(`switching to built-in mic from ${track.label}`)
+      }, 800)
     })
 
     store.getState().setPhase('dormant')

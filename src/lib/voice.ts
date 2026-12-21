@@ -629,6 +629,9 @@ export async function startBridgeVoice(
       if (!res.ok) {
         diag.restarts++
         diag.lastError = `stt ${res.status}`
+        if (res.status === 507) {
+          h.onError("Your Mac's disk is full — Jarvis can't hear you until space is freed.")
+        }
         drop(`transcription failed (${res.status})`)
         return
       }
