@@ -60,10 +60,26 @@ const WISPR_WAKE_TAIL_MS = 250
 /** After stopping Wispr, how long to wait for its paste before giving up. */
 const WISPR_PASTE_TIMEOUT_MS = 8000
 const WISPR_STATUS_POLL_MS = 15000
+/** After stopping Wispr, how long its paste gets before our own STT answers. */
+const WISPR_PASTE_GRACE_MS = 2500
+/** Longest silence-free hold while Wispr is live (bridge dismisses at 25s). */
+const WISPR_MAX_HOLD_MS = 24000
 
 /** "close now", "Jarvis, hide", "go away please" — hide to the menu bar. */
 const CLOSE_WIDGET =
   /^(?:(?:okay|ok|please|hey|jarvis)[,\s]+)*(?:close|hide|minimi[sz]e|go\s+away|dismiss)(?:[,\s]+(?:now|yourself|the\s+widget|widget|jarvis|please))*[.!?]*$/i
+
+/** Loose match: a late Wispr paste of words our own STT already answered. */
+function sameWords(a: string, b: string): boolean {
+  const words = (t: string) =>
+    new Set(t.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(Boolean))
+  const x = words(a)
+  const y = words(b)
+  if (!x.size || !y.size) return false
+  let shared = 0
+  for (const w of x) if (y.has(w)) shared++
+  return shared / Math.max(x.size, y.size) >= 0.5
+}
 
 /** A bare "close now" (no "Jarvis") is honoured only this soon after an answer,
  *  so a stray "close" from a TV or another person can't hide the widget. */
@@ -123,6 +139,17 @@ export default function App() {
   const wisprBypass = useRef(false)
   /** When the last answer finished; gates the bare "close now" command. */
   const lastAnswerAt = useRef(0)
+  /** Wispr was stopped and its paste is due before this time (0 = none). */
+  const wisprPasteDue = useRef(0)
+  const wisprFallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** Our STT already answered this turn; a late Wispr paste of it is a dupe. */
+  const wisprFallbackSaid = useRef({ text: '', until: 0 })
+
+  const clearWisprFallback = () => {
+    if (wisprFallbackTimer.current) clearTimeout(wisprFallbackTimer.current)
+    wisprFallbackTimer.current = null
+    wisprPasteDue.current = 0
+  }
 
   const releaseWisprControl = (dismiss = false) => {
     if (wisprVerifyTimer.current) {
@@ -140,6 +167,7 @@ export default function App() {
       // this. If the paste never lands (window lost focus, Wispr hiccup), drop
       // back to wake-listening instead of sitting in 'listening' forever.
       if (!dismiss) {
+        wisprPasteDue.current = Date.now() + WISPR_PASTE_GRACE_MS
         clearIdle()
         idleTimer.current = setTimeout(goDormant, WISPR_PASTE_TIMEOUT_MS)
       }
@@ -176,6 +204,7 @@ export default function App() {
     clearIdle()
     silence()
     releaseWisprControl(true)
+    clearWisprFallback()
     wisprBypass.current = false
     turn.current++
     const s = store.getState()
@@ -551,6 +580,12 @@ export default function App() {
       music.duck(false)
     }
     store.getState().setPhase('listening')
+    // Re-arm rather than leave no timer: a segment that transcribes to nothing
+    // used to strand him in 'listening' for good, deaf to everything but noise.
+    idleTimer.current = setTimeout(
+      goDormant,
+      wisprControlHeld.current ? WISPR_MAX_HOLD_MS : AWAIT_SPEECH_MS,
+    )
   }
 
   const tryHandleClearChat = (raw: string): boolean => {
@@ -586,14 +621,41 @@ export default function App() {
       return
     }
     if (s.wispr.enabled && s.wispr.running && !wisprBypass.current) {
+      if (/^(?:stop|cancel|quiet|enough|shut\s+up)[.!?]*$/i.test(text.trim())) {
+        goDormant()
+        return
+      }
+      if (CLOSE_WIDGET.test(text.trim())) {
+        closeToTray()
+        return
+      }
+      // Our own transcript of the words Wispr was dictating. Wispr's paste is
+      // preferred; this answers only if the paste hasn't landed in time
+      // (Jarvis not focused, Wispr slow or stuck).
+      if (wisprPasteDue.current) {
+        const backup = refineVoiceText(text.replace(LEADING_NAME, '').trim())
+        if (!backup) return
+        if (wisprFallbackTimer.current) clearTimeout(wisprFallbackTimer.current)
+        wisprFallbackTimer.current = setTimeout(
+          () => {
+            wisprFallbackTimer.current = null
+            if (!wisprPasteDue.current) return // the paste won
+            wisprPasteDue.current = 0
+            wisprFallbackSaid.current = { text: backup, until: Date.now() + 8000 }
+            void respond(backup)
+          },
+          Math.max(0, wisprPasteDue.current - Date.now()),
+        )
+        return
+      }
+      // "Hey Jarvis …" goes through onWake: it summons the widget and, with no
+      // trailing command, starts Wispr again.
       if (WAKE.test(text)) {
         onWake(afterWake(text))
-      } else if (/^(?:stop|cancel|quiet|enough|shut\s+up)[.!?]*$/i.test(text.trim())) {
-        goDormant()
-      } else if (CLOSE_WIDGET.test(text.trim())) {
-        closeToTray()
+        return
       }
-      return
+      // Wispr is not live, so nothing else is taking the words: answer them
+      // with the built-in voice rather than ignoring everything but the name.
     }
     const said = text.replace(LEADING_NAME, '').trim()
     if (!said) {
@@ -632,6 +694,9 @@ export default function App() {
   const submitText = (raw: string) => {
     const text = raw.trim()
     if (!text) return
+    const dupe = wisprFallbackSaid.current
+    if (Date.now() < dupe.until && sameWords(text, dupe.text)) return
+    clearWisprFallback()
     releaseWisprControl()
     const p = store.getState().phase
     if (p === 'offline' || p === 'boot') return
@@ -884,7 +949,11 @@ export default function App() {
         if (wisprControlHeld.current) {
           // Only stop Wispr Flow after real post-wake speech was heard (the
           // tail of "Hey Jarvis" itself is excluded by WISPR_WAKE_TAIL_MS).
-          if (wisprHeardSpeech.current) releaseWisprControl(false)
+          // That segment is still transcribed by us, as the backup answer.
+          if (wisprHeardSpeech.current) {
+            releaseWisprControl(false)
+            return false
+          }
           return true
         }
         return false
