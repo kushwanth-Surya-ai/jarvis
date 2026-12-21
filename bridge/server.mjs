@@ -84,7 +84,17 @@ function ensureWisprBinary() {
   return WISPR_BIN
 }
 
-async function runWispr(cmd) {
+// One helper call at a time, in order. Each command toggles Wispr with
+// fn+space and polls its config; two interleaved toggles (a late dismiss from
+// the last turn landing mid-start) cancel each other and Jarvis goes deaf.
+let wisprQueue = Promise.resolve()
+function runWispr(cmd) {
+  const run = wisprQueue.then(() => runWisprNow(cmd))
+  wisprQueue = run.catch(() => {})
+  return run
+}
+
+async function runWisprNow(cmd) {
   if (process.platform !== 'darwin') {
     return { ok: false, trusted: false, wisprRunning: false, error: 'darwin-only' }
   }
@@ -103,6 +113,14 @@ async function runWispr(cmd) {
 }
 const localSttAvailable =
   existsSync(LOCAL_STT_PYTHON) && existsSync(LOCAL_STT_SCRIPT)
+
+// Compile the Wispr helper now, not on the first "Hey Jarvis": swiftc is
+// synchronous and would stall the bridge for seconds mid-wake.
+try {
+  ensureWisprBinary()
+} catch (err) {
+  console.error(`[jarvis] wispr helper build failed: ${err?.message || err}`)
+}
 
 let sttWorker = null
 let sttSeq = 0

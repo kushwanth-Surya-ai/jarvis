@@ -55,6 +55,11 @@ const AWAIT_SPEECH_MS = 14000
  *  drops back to standby. Long enough that you don't have to say the name
  *  again to continue a thought. */
 const FOLLOW_UP_MS = 8000
+/** Speech starting this soon after the wake is the tail of "Hey Jarvis". */
+const WISPR_WAKE_TAIL_MS = 250
+/** After stopping Wispr, how long to wait for its paste before giving up. */
+const WISPR_PASTE_TIMEOUT_MS = 8000
+const WISPR_STATUS_POLL_MS = 15000
 
 const THINKING_FILLERS = [
   'One moment, sir.',
@@ -99,6 +104,8 @@ export default function App() {
   const wisprHeardSpeech = useRef(false)
   const wisprArmedAt = useRef(0)
   const wisprVerifyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** Wispr failed to start this turn: the built-in voice owns the command. */
+  const wisprBypass = useRef(false)
 
   const releaseWisprControl = (dismiss = false) => {
     if (wisprVerifyTimer.current) {
@@ -112,8 +119,29 @@ export default function App() {
       void fetch(`${BRIDGE_HTTP_URL}${dismiss ? '/wispr/dismiss' : '/wispr/stop'}`, {
         method: 'POST',
       }).catch(() => {})
+      // Watchdog: after a stop, Wispr pastes the text and submitText() clears
+      // this. If the paste never lands (window lost focus, Wispr hiccup), drop
+      // back to wake-listening instead of sitting in 'listening' forever.
+      if (!dismiss) {
+        clearIdle()
+        idleTimer.current = setTimeout(goDormant, WISPR_PASTE_TIMEOUT_MS)
+      }
     }
   }
+
+  /** Re-read Wispr Flow's state; launched/quit/permission changes apply live. */
+  const refreshWispr = () =>
+    fetch(`${BRIDGE_HTTP_URL}/wispr/status`)
+      .then((r) => r.json())
+      .then((st: { trusted?: boolean; wisprRunning?: boolean }) => {
+        const running = Boolean(st.wisprRunning)
+        store.getState().setWispr({
+          running,
+          trusted: Boolean(st.trusted),
+          mode: running ? 'wispr-only' : 'builtin',
+        })
+      })
+      .catch(() => {})
 
   // -- helpers --------------------------------------------------------------
 
@@ -131,6 +159,7 @@ export default function App() {
     clearIdle()
     silence()
     releaseWisprControl(true)
+    wisprBypass.current = false
     turn.current++
     const s = store.getState()
     s.setCaption('')
@@ -410,29 +439,36 @@ export default function App() {
     store.getState().setPhase('waking')
 
     const w = store.getState().wispr
+    wisprBypass.current = false
     if (w.enabled && w.running && w.trusted) {
       // Do not play spoken greeting while Wispr Flow hands-free starts listening.
       wisprHeardSpeech.current = false
-      wisprArmedAt.current = Date.now() + 1200
+      wisprArmedAt.current = Date.now() + WISPR_WAKE_TAIL_MS
       wisprControlHeld.current = true
       store.getState().setWispr({ active: true })
-      setTimeout(() => {
+      // Wispr pastes into whatever has focus — take it now, not on the next
+      // React render, so the first words land in the bar.
+      window.focus()
+      ;(document.querySelector('.wispr-input') as HTMLInputElement | null)?.focus({
+        preventScroll: true,
+      })
+      // Fail over to the built-in voice: release the hold, re-read status so
+      // onUtterance stops treating input as wake-only, and keep listening.
+      const fallBack = () => {
         if (!wisprControlHeld.current) return
-        void fetch(`${BRIDGE_HTTP_URL}/wispr/start`, { method: 'POST' })
-          .then((r) => r.json())
-          .then((res: { ok?: boolean; dictating?: boolean }) => {
-            if (!res.ok) {
-              wisprControlHeld.current = false
-              wisprHeardSpeech.current = false
-              store.getState().setWispr({ active: false })
-            }
-          })
-          .catch(() => {
-            wisprControlHeld.current = false
-            wisprHeardSpeech.current = false
-            store.getState().setWispr({ active: false })
-          })
-      }, 160)
+        wisprBypass.current = true
+        wisprControlHeld.current = false
+        wisprHeardSpeech.current = false
+        store.getState().setWispr({ active: false, running: false, mode: 'builtin' })
+        void refreshWispr()
+        listen(AWAIT_SPEECH_MS)
+      }
+      void fetch(`${BRIDGE_HTTP_URL}/wispr/start`, { method: 'POST' })
+        .then((r) => r.json())
+        .then((res: { ok?: boolean }) => {
+          if (!res.ok) fallBack()
+        })
+        .catch(fallBack)
       listen(AWAIT_SPEECH_MS)
       return
     }
@@ -459,7 +495,7 @@ export default function App() {
     s.setTranscribing(false)
     if (phase === 'offline' || phase === 'boot') return
     if (phase === 'dormant' && !spaceHeld.current) return
-    if (wisprControlHeld.current && Date.now() >= wisprArmedAt.current - 600) {
+    if (wisprControlHeld.current && Date.now() >= wisprArmedAt.current) {
       wisprHeardSpeech.current = true
     }
 
@@ -512,7 +548,7 @@ export default function App() {
       onWake('')
       return
     }
-    if (s.wispr.enabled && s.wispr.running) {
+    if (s.wispr.enabled && s.wispr.running && !wisprBypass.current) {
       if (WAKE.test(text)) {
         onWake(afterWake(text))
       } else if (/^(?:stop|cancel|quiet|enough|shut\s+up)[.!?]*$/i.test(text.trim())) {
@@ -791,19 +827,12 @@ export default function App() {
     await probeCapabilities()
     store.getState().setVoice(currentVoiceName())
 
-    void fetch(`${BRIDGE_HTTP_URL}/wispr/status`)
-      .then((r) => r.json())
-      .then((st: { ok?: boolean; trusted?: boolean; wisprRunning?: boolean }) => {
-        const running = Boolean(st.wisprRunning)
-        const trusted = Boolean(st.trusted)
-        store.getState().setWispr({
-          running,
-          trusted,
-          mode: running ? 'wispr-only' : 'builtin',
-          note: '',
-        })
-      })
-      .catch(() => {})
+    void refreshWispr()
+    // Keep it live: Wispr launched after Jarvis, or Accessibility granted
+    // later, used to be ignored until a reload.
+    setInterval(() => {
+      if (!wisprControlHeld.current) void refreshWispr()
+    }, WISPR_STATUS_POLL_MS)
 
     // One voice loop, started once, running until the page closes.
     voice.current = await startVoice({
@@ -814,11 +843,9 @@ export default function App() {
       onTranscribing,
       onEndCapture: () => {
         if (wisprControlHeld.current) {
-          // Only stop Wispr Flow after real post-wake speech was heard AND the
-          // startup grace window passed — never let pre-wake noise turn it off.
-          if (wisprHeardSpeech.current && Date.now() >= wisprArmedAt.current) {
-            releaseWisprControl(false)
-          }
+          // Only stop Wispr Flow after real post-wake speech was heard (the
+          // tail of "Hey Jarvis" itself is excluded by WISPR_WAKE_TAIL_MS).
+          if (wisprHeardSpeech.current) releaseWisprControl(false)
           return true
         }
         return false
