@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  ipcMain,
   Menu,
   Tray,
   nativeImage,
@@ -11,7 +12,7 @@ import {
 } from 'electron'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { deflateSync } from 'node:zlib'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -146,21 +147,43 @@ function positionNearTray() {
   mainWindow.setPosition(x, y, false)
 }
 
+/** Show on whatever Space/screen the user is on and steal focus for Wispr. */
+function summonWindow() {
+  if (!mainWindow) return
+  if (!mainWindow.isVisible()) positionNearTray()
+  // app.hide() in hideToTray() hides the whole app; a window shown while the
+  // app is hidden stays off screen, so unhide the app first.
+  if (process.platform === 'darwin') app.show()
+  mainWindow.show()
+  mainWindow.moveTop()
+  app.focus({ steal: true })
+  mainWindow.focus()
+  mainWindow.webContents.focus()
+  refreshTrayMenu()
+}
+
+/** Hide to the menu bar and hand focus back to the app the user was in. */
+function hideToTray() {
+  if (!mainWindow) return
+  mainWindow.hide()
+  if (process.platform === 'darwin') app.hide()
+  refreshTrayMenu()
+}
+
+ipcMain.on('jarvis:summon', () => summonWindow())
+ipcMain.on('jarvis:hide', () => hideToTray())
+
+const trayTitle = () => (jarvisEnabled ? ' JARVIS' : ' OFF')
+
 function toggleWindow() {
   if (!mainWindow) return
-  if (mainWindow.isVisible()) {
-    mainWindow.hide()
-  } else {
-    positionNearTray()
-    mainWindow.show()
-    mainWindow.focus()
-  }
-  refreshTrayMenu()
+  if (mainWindow.isVisible()) hideToTray()
+  else summonWindow()
 }
 
 async function setJarvisActive(next) {
   jarvisEnabled = next
-  if (tray) tray.setTitle(jarvisEnabled ? ' ON' : ' OFF')
+  if (tray) tray.setTitle(trayTitle())
   if (!mainWindow) return
   if (jarvisEnabled) {
     await ensureBackend()
@@ -265,21 +288,26 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
+      preload: join(__dirname, 'preload.cjs'),
     },
   })
 
-  mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  // skipTransformProcessType: without it this call flips the process type and
+  // briefly undoes app.dock.hide() (menu-bar-only accessory mode).
+  mainWindow.setVisibleOnAllWorkspaces(true, {
+    visibleOnFullScreen: true,
+    skipTransformProcessType: true,
+  })
 
   mainWindow.on('close', (e) => {
     if (!isQuitting) {
       e.preventDefault()
-      mainWindow.hide()
-      refreshTrayMenu()
+      hideToTray()
     }
   })
 
   tray = new Tray(makeTrayIcon())
-  tray.setTitle(' ON')
+  tray.setTitle(trayTitle())
   tray.on('click', () => toggleWindow())
   tray.on('right-click', () => tray.popUpContextMenu(buildTrayMenu()))
   refreshTrayMenu()

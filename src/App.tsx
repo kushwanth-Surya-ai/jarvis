@@ -61,6 +61,21 @@ const WISPR_WAKE_TAIL_MS = 250
 const WISPR_PASTE_TIMEOUT_MS = 8000
 const WISPR_STATUS_POLL_MS = 15000
 
+/** "close now", "Jarvis, hide", "go away please" — hide to the menu bar. */
+const CLOSE_WIDGET =
+  /^(?:(?:okay|ok|please|hey|jarvis)[,\s]+)*(?:close|hide|minimi[sz]e|go\s+away|dismiss)(?:[,\s]+(?:now|yourself|the\s+widget|widget|jarvis|please))*[.!?]*$/i
+
+/** A bare "close now" (no "Jarvis") is honoured only this soon after an answer,
+ *  so a stray "close" from a TV or another person can't hide the widget. */
+const IDLE_CLOSE_WINDOW_MS = 30000
+
+/** Desktop shell bridge (electron/preload.cjs); absent in a plain browser. */
+declare global {
+  interface Window {
+    jarvisShell?: { summon: () => void; hide: () => void }
+  }
+}
+
 const THINKING_FILLERS = [
   'One moment, sir.',
   'Checking that now.',
@@ -106,6 +121,8 @@ export default function App() {
   const wisprVerifyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   /** Wispr failed to start this turn: the built-in voice owns the command. */
   const wisprBypass = useRef(false)
+  /** When the last answer finished; gates the bare "close now" command. */
+  const lastAnswerAt = useRef(0)
 
   const releaseWisprControl = (dismiss = false) => {
     if (wisprVerifyTimer.current) {
@@ -181,6 +198,12 @@ export default function App() {
     idleTimer.current = setTimeout(goDormant, window)
   }
 
+  /** Hide to the menu bar and go back to waiting for "Hey Jarvis". */
+  const closeToTray = () => {
+    goDormant()
+    window.jarvisShell?.hide()
+  }
+
   // -- one turn -------------------------------------------------------------
 
   const preloadImage = (url?: string) =>
@@ -203,6 +226,10 @@ export default function App() {
     })
 
   const respond = async (said: string): Promise<void> => {
+    if (CLOSE_WIDGET.test(said.trim())) {
+      closeToTray()
+      return
+    }
     const mine = ++turn.current
     const stale = () => mine !== turn.current
 
@@ -365,6 +392,7 @@ export default function App() {
       clearTimeout(thinkingTimer)
       if (maxHoldTimer) clearTimeout(maxHoldTimer)
       if (!stale()) {
+        lastAnswerAt.current = Date.now()
         speaker.current = null
         sfx.duck(false)
         music.duck(false)
@@ -421,6 +449,15 @@ export default function App() {
       sfx.duck(false)
       music.duck(false)
     }
+
+    // "Jarvis, close now" in one breath: don't flash the widget up first.
+    if (trailing && CLOSE_WIDGET.test(trailing.trim())) {
+      closeToTray()
+      return
+    }
+    // From any Space or screen: bring the widget forward and take focus
+    // before Wispr starts, so what it types lands in Jarvis.
+    window.jarvisShell?.summon()
 
     store.getState().setError(null)
     store.getState().setCaption('')
@@ -553,6 +590,8 @@ export default function App() {
         onWake(afterWake(text))
       } else if (/^(?:stop|cancel|quiet|enough|shut\s+up)[.!?]*$/i.test(text.trim())) {
         goDormant()
+      } else if (CLOSE_WIDGET.test(text.trim())) {
+        closeToTray()
       }
       return
     }
@@ -851,6 +890,13 @@ export default function App() {
         return false
       },
       onUtterance,
+      // "close now" works without "Jarvis" first, right after he answers.
+      onIdleCommand: (text: string) => {
+        if (Date.now() - lastAnswerAt.current > IDLE_CLOSE_WINDOW_MS) return false
+        if (!CLOSE_WIDGET.test(text.trim())) return false
+        closeToTray()
+        return true
+      },
       onError: (message: string) => {
         store.getState().setError(message)
       },

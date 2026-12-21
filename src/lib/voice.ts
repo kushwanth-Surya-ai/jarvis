@@ -50,6 +50,11 @@ export type VoiceHandlers = {
   onTranscribing?: (busy: boolean) => void
   /** Optional hook when VAD finishes a spoken segment; return true to skip /stt. */
   onEndCapture?: () => boolean | void
+  /**
+   * A non-wake phrase heard while dormant. Return true if it was a standalone
+   * command (e.g. "close now") so it is not logged as dropped.
+   */
+  onIdleCommand?: (text: string) => boolean
   /** A complete, endpointed utterance. */
   onUtterance: (text: string) => void
   /** The recogniser is unusable. Distinct from the user saying nothing. */
@@ -654,6 +659,8 @@ export async function startBridgeVoice(
           diag.dropped = ''
           diag.accepted++
           h.onWake(afterWake(said))
+        } else if (h.onIdleCommand?.(said)) {
+          diag.accepted++
         } else {
           drop(`heard "${said.slice(-40)}" — not his name`)
         }
@@ -867,6 +874,8 @@ function startBrowserVoice(h: VoiceHandlers): Voice {
         diag.dropped = ''
         diag.accepted++
         h.onWake(afterWake(text))
+      } else if (h.onIdleCommand?.(text)) {
+        diag.accepted++
       } else {
         drop(`heard "${text.slice(-40)}" — not his name`)
       }

@@ -242,13 +242,18 @@ export function Hud({
     // above the 3D scene, so a background drawn inside it would cover the
     // reactor rather than sit behind it. --bg is what html, body, #root and the
     // boot screen all pin themselves to.
+    // Wispr live wins: a deep red ground is the "I'm listening" signal.
     const root = document.documentElement
-    if (ui.background) root.style.setProperty('--bg', ui.background)
+    const bg = wispr.active ? '#2a0204' : ui.background
+    if (bg) root.style.setProperty('--bg', bg)
     else root.style.removeProperty('--bg')
-  }, [ui.background])
+  }, [ui.background, wispr.active])
 
   return (
-    <div className="hud" style={{ ['--accent' as string]: colour }}>
+    <div
+      className={`hud${wispr.active ? ' is-wispr-live' : ''}`}
+      style={{ ['--accent' as string]: colour }}
+    >
       {/* First in the tree on purpose. Everything after it is positioned with
           `z-index: auto`, so paint order is document order and the sweep stays
           behind the transcript and the panels without a z-index war. */}

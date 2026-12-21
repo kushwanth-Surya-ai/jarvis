@@ -401,6 +401,12 @@ body::after {
   cursor: pointer;
 }
 
+/* Summoned and listening through Wispr: red edge glow over the red ground. */
+.hud.is-wispr-live {
+  box-shadow: inset 0 0 90px rgba(255, 40, 40, 0.45);
+  transition: box-shadow 180ms ease;
+}
+
 .wispr-pill.is-live {
   background: rgba(255, 59, 48, 0.22);
   border-color: #ff3b30;
